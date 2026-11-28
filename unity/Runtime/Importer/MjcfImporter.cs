@@ -21,7 +21,7 @@ using UnityEngine.Rendering;
 
 namespace Mujoco {
 // API for importing Mujoco XML files into Unity scenes.
-public class MjcfImporter {
+public partial class MjcfImporter {
   // Any materials created at runtime will only be automatically cleaned up if no other objects
   // reference it AND Unity changes scenes. In long-running worlds with no scene resets, this means
   // those materials are never cleaned even after their MjBodies are destroyed, so we cache a
@@ -307,7 +307,7 @@ public class MjcfImporter {
         break;
       }
       case "plugin": {
-        Debug.Log($"Plugin elements are only partially supported.");
+        ParsePluginChild(child, parentObject);
         break;
       }
 

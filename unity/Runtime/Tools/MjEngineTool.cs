@@ -42,6 +42,7 @@ public static class MjEngineTool {
   // Loads a model from the specified file.
   // `filename` should contain an absolute path to the file.
   public static unsafe MujocoLib.mjModel_* LoadModelFromFile(string fileName) {
+    MjPluginLibraries.EnsureLoaded();
     var errorBuf = new StringBuilder(1024);
     MujocoLib.mjModel_* model = MujocoLib.mj_loadXML(fileName, null, errorBuf, 1024);
     if (model == null || errorBuf.Length > 0) {
@@ -63,6 +64,7 @@ public static class MjEngineTool {
   // Loads a model from a string.
   // It allows to perform diskless instantiation of Mujoco models.
   public static unsafe MujocoLib.mjModel_* LoadModelFromString(string contents) {
+    MjPluginLibraries.EnsureLoaded();
     using (var vfs = new MjVfs()) {
       var filename = "filename";
       vfs.AddFile(filename, contents);

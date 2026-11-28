@@ -1,0 +1,44 @@
+# A passive-force plugin for bodies in water: buoyancy, linear and quadratic damping, added-mass
+# Coriolis terms and a constant current. Plain C11. Not verified with Bazel in this repository, only
+# the CMake build is (see README.md).
+
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//plugin:mujoco_plugin.bzl", "mujoco_plugin")
+
+cc_library(
+    name = "hydrodynamics",
+    srcs = [
+        "hydro_world.c",
+        "hydrodynamics.c",
+    ],
+    hdrs = [
+        "hydro_world.h",
+        "hydrodynamics.h",
+    ],
+    conlyopts = ["-std=c11"],
+    copts = ["-fvisibility=hidden"],
+    linkstatic = True,
+    local_defines = ["MUJOCO_DLL_EXPORTS"],
+    deps = ["//:libmujoco_hdrs"],
+)
+
+cc_library(
+    name = "register",
+    srcs = ["register.c"],
+    conlyopts = ["-std=c11"],
+    copts = ["-fvisibility=hidden"],
+    linkstatic = True,
+    local_defines = ["MUJOCO_DLL_EXPORTS"],
+    visibility = ["//:visibility"],
+    deps = [
+        ":hydrodynamics",
+        "//:libmujoco_hdrs",
+    ],
+    alwayslink = 1,
+)
+
+mujoco_plugin(
+    name = "robosim_hydrodynamics",
+    library_name = "librobosim_hydrodynamics",
+    deps = [":register"],
+)

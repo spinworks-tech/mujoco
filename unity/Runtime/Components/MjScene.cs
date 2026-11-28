@@ -450,8 +450,17 @@ public class MjScene : MonoBehaviour {
             (component is MjInertial) ||
             (component is MjBaseJoint) ||
             (component is MjGeom) ||
-            (component is MjSite)),
+            (component is MjSite) ||
+            (component is MjPluginInstance)),
         worldMjcf);
+
+    // The plugin instances of the bodies' <plugin> elements, in the extension section that names
+    // them. It comes first in the document, like in MuJoCo's own files.
+    var extensionMjcf = MjPluginInstance.GenerateExtensionMjcf(
+        doc, components.OfType<MjPluginInstance>());
+    if (extensionMjcf != null) {
+      MjRoot.InsertBefore(extensionMjcf, worldMjcf);
+    }
 
     // Non-hierarchical sections:
     MjRoot.AppendChild(GenerateMjcfSection(
