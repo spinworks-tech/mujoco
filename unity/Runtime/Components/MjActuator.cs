@@ -20,7 +20,7 @@ using UnityEngine;
 
 namespace Mujoco {
 // Actuators provide means to set joints in motion.
-public class MjActuator : MjComponent {
+public partial class MjActuator : MjComponent {
 
   public enum ActuatorType {
     General,
@@ -339,23 +339,28 @@ public class MjActuator : MjComponent {
     }
     Joint = mjcf.GetObjectReferenceAttribute<MjBaseJoint>("joint");
     Tendon = mjcf.GetObjectReferenceAttribute<MjBaseTendon>("tendon");
+    ParseSiteMjcf(mjcf);
   }
 
   // Generate implementation specific XML element.
   protected override XmlElement OnGenerateMjcf(XmlDocument doc) {
-    if (Joint == null && Tendon == null) {
-      throw new InvalidOperationException($"Actuator {name} is not assigned a joint nor tendon.");
+    if (Joint == null && Tendon == null && Site == null) {
+      throw new InvalidOperationException(
+        $"Actuator {name} is not assigned a joint, tendon nor site.");
     }
     if (Joint != null && Tendon != null) {
       throw new InvalidOperationException(
         $"Actuator {name} can't have both a tendon and a joint target.");
     }
+    CheckSiteTarget();
 
     var mjcf = doc.CreateElement(Type.ToString().ToLowerInvariant());
     if (Joint != null) {
       mjcf.SetAttribute("joint", Joint.MujocoName);
-    } else {
+    } else if (Tendon != null) {
       mjcf.SetAttribute("tendon", Tendon.MujocoName);
+    } else {
+      mjcf.SetAttribute("site", Site.MujocoName);
     }
     CommonParams.ToMjcf(mjcf);
 
@@ -397,6 +402,7 @@ public class MjActuator : MjComponent {
       Debug.LogError(
           $"Actuator {name} can't have both a tendon and a joint target.", this);
     }
+    ValidateSiteTarget();
   }
 }
 }
