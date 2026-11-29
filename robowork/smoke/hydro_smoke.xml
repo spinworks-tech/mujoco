@@ -1,0 +1,27 @@
+<!-- Build smoke test for robosim.hydrodynamics: one free box, partly under the water surface.
+     The values are plain examples, not physics values of the game. -->
+<mujoco model="hydro_smoke">
+  <option timestep="0.002"/>
+
+  <extension>
+    <plugin plugin="robosim.hydrodynamics">
+      <instance name="smoke_water">
+        <config key="density" value="1000"/>
+        <config key="surface" value="0"/>
+        <config key="volume" value="0.008"/>
+        <config key="height" value="0.2"/>
+        <config key="linear_damping" value="20 20 20 5 5 5"/>
+        <config key="quadratic_damping" value="50 50 50 5 5 5"/>
+        <config key="added_mass" value="2 2 2 0.1 0.1 0.1"/>
+      </instance>
+    </plugin>
+  </extension>
+
+  <worldbody>
+    <body name="box" pos="0 0 0.05">
+      <freejoint/>
+      <geom type="box" size="0.1 0.1 0.1" mass="6"/>
+      <plugin instance="smoke_water"/>
+    </body>
+  </worldbody>
+</mujoco>

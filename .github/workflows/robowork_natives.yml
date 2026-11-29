@@ -1,0 +1,274 @@
+# RoboWork: builds the native libraries that RoboSim/Assets/Plugins holds (MuJoCo and the
+# robosim.hydrodynamics plugin) for macOS, Linux and Windows from one commit, runs a smoke program
+# on each and uploads the libraries as artifacts. See robowork/README.md.
+#
+# Run it by hand:   gh workflow run robowork_natives.yml --ref <branch>
+# or push the commit to a branch named robowork-natives/<name>.
+
+name: robowork natives
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "robowork-natives/**"
+
+permissions:
+  contents: read
+
+jobs:
+  # The MuJoCo version comes from the header, so no file in this workflow names it.
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+      sha: ${{ steps.read.outputs.sha }}
+    steps:
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      with:
+        persist-credentials: false
+
+    - name: Read the version from include/mujoco/mujoco.h
+      id: read
+      run: |
+        h="$(sed -n 's/^#define mjVERSION_HEADER[[:space:]]*\([0-9][0-9]*\).*/\1/p' include/mujoco/mujoco.h)"
+        if [ -z "${h}" ]; then
+          echo "mjVERSION_HEADER not found in include/mujoco/mujoco.h" >&2
+          exit 1
+        fi
+        echo "version=$((h / 1000000)).$((h / 1000 % 1000)).$((h % 1000))" >> "${GITHUB_OUTPUT}"
+        echo "sha=${GITHUB_SHA::7}" >> "${GITHUB_OUTPUT}"
+
+  macos:
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      V: ${{ needs.version.outputs.version }}
+    steps:
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      with:
+        persist-credentials: false
+
+    - name: Prepare
+      run: |
+        brew install ninja
+        # MuJoCo's framework build calls tapi at this fixed path.
+        tapi=/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/tapi
+        if [ ! -x "${tapi}" ]; then
+          dev="$(xcode-select -p)"
+          sudo ln -sfn "${dev%/Contents/Developer}" /Applications/Xcode.app
+        fi
+        test -x "${tapi}"
+
+    # Universal binary, built as MuJoCo's macOS framework: the library gets the install name
+    # @rpath/mujoco.framework/Versions/A/libmujoco.<version>.dylib that the official release has.
+    - name: Configure
+      run: |
+        cmake -S . -B build -G Ninja \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+          -DMUJOCO_BUILD_MACOS_FRAMEWORKS=ON \
+          -DMUJOCO_BUILD_EXAMPLES=OFF \
+          -DMUJOCO_BUILD_SIMULATE=OFF \
+          -DMUJOCO_BUILD_STUDIO=OFF \
+          -DMUJOCO_BUILD_TESTS=OFF \
+          -DMUJOCO_TEST_PYTHON_UTIL=OFF
+
+    - name: Build
+      run: cmake --build build --target mujoco hydrodynamics
+
+    - name: Collect the libraries
+      run: |
+        mkdir -p natives/Osx
+        cp -L "build/lib/mujoco.framework/Versions/A/libmujoco.${V}.dylib" natives/Osx/
+        cp "natives/Osx/libmujoco.${V}.dylib" natives/Osx/mujoco.dylib
+        cp build/lib/mujoco_plugin/librobosim_hydrodynamics.dylib natives/Osx/
+
+    - name: Inspect the libraries
+      run: |
+        mkdir -p logs
+        {
+          expected="@rpath/mujoco.framework/Versions/A/libmujoco.${V}.dylib"
+          lipo -info "natives/Osx/libmujoco.${V}.dylib" "natives/Osx/librobosim_hydrodynamics.dylib"
+          for lib in "libmujoco.${V}.dylib" librobosim_hydrodynamics.dylib; do
+            for arch in arm64 x86_64; do
+              lipo "natives/Osx/${lib}" -verify_arch "${arch}"
+            done
+          done
+          otool -arch arm64 -D "natives/Osx/libmujoco.${V}.dylib"
+          otool -arch arm64 -L natives/Osx/librobosim_hydrodynamics.dylib
+          test "$(otool -arch arm64 -D "natives/Osx/libmujoco.${V}.dylib" | tail -n 1)" = "${expected}"
+          test "$(otool -arch x86_64 -D "natives/Osx/libmujoco.${V}.dylib" | tail -n 1)" = "${expected}"
+          otool -arch arm64 -L natives/Osx/librobosim_hydrodynamics.dylib | grep -F "${expected}"
+        } 2>&1 | tee logs/inspect.log
+
+    - name: Smoke test
+      run: |
+        mkdir -p logs
+        cmake -S robowork/smoke -B build-smoke -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          -DMUJOCO_INCLUDE_DIR="${PWD}/include" \
+          -DMUJOCO_LIBRARY="${PWD}/build/lib/mujoco.framework/Versions/A/libmujoco.${V}.dylib" \
+          -DMUJOCO_RPATH="${PWD}/build/lib"
+        cmake --build build-smoke
+        build-smoke/hydro_smoke natives/Osx/librobosim_hydrodynamics.dylib robowork/smoke/hydro_smoke.xml 2>&1 \
+          | tee logs/smoke.log
+
+    - name: Upload the libraries
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: robowork-natives-${{ needs.version.outputs.version }}-${{ needs.version.outputs.sha }}-osx
+        path: natives
+        if-no-files-found: error
+
+    - name: Upload the logs
+      if: always()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: robowork-natives-${{ needs.version.outputs.version }}-${{ needs.version.outputs.sha }}-osx-logs
+        path: logs
+
+  linux:
+    needs: version
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      V: ${{ needs.version.outputs.version }}
+    steps:
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      with:
+        persist-credentials: false
+
+    - name: Prepare
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y ninja-build
+
+    # gcc-12 like MuJoCo's own ubuntu-22.04 build. MuJoCo's CMake has no option for a static C++
+    # runtime, so the linker flag does it; the library then needs no libstdc++.so.
+    - name: Configure
+      run: |
+        cmake -S . -B build -G Ninja \
+          -DCMAKE_C_COMPILER=gcc-12 \
+          -DCMAKE_CXX_COMPILER=g++-12 \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++" \
+          -DMUJOCO_BUILD_EXAMPLES=OFF \
+          -DMUJOCO_BUILD_SIMULATE=OFF \
+          -DMUJOCO_BUILD_STUDIO=OFF \
+          -DMUJOCO_BUILD_TESTS=OFF \
+          -DMUJOCO_TEST_PYTHON_UTIL=OFF
+
+    - name: Build
+      run: cmake --build build --target mujoco hydrodynamics
+
+    - name: Collect the libraries
+      run: |
+        mkdir -p natives/Linux
+        cp -L "build/lib/libmujoco.so.${V}" natives/Linux/
+        cp -L build/lib/libmujoco.so natives/Linux/
+        cp build/lib/mujoco_plugin/librobosim_hydrodynamics.so natives/Linux/
+
+    - name: Inspect the libraries
+      run: |
+        mkdir -p logs
+        {
+          for lib in "libmujoco.so.${V}" librobosim_hydrodynamics.so; do
+            echo "== ${lib}"
+            readelf -d "natives/Linux/${lib}" | grep -E "NEEDED|SONAME"
+            echo "highest glibc symbol version: $(objdump -T "natives/Linux/${lib}" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1)"
+          done
+          if readelf -d "natives/Linux/libmujoco.so.${V}" | grep -q "libstdc++"; then
+            echo "libmujoco depends on libstdc++.so" >&2
+            exit 1
+          fi
+        } 2>&1 | tee logs/inspect.log
+
+    - name: Smoke test
+      run: |
+        mkdir -p logs
+        cmake -S robowork/smoke -B build-smoke -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          -DMUJOCO_INCLUDE_DIR="${PWD}/include" \
+          -DMUJOCO_LIBRARY="${PWD}/build/lib/libmujoco.so.${V}"
+        cmake --build build-smoke
+        build-smoke/hydro_smoke natives/Linux/librobosim_hydrodynamics.so robowork/smoke/hydro_smoke.xml 2>&1 \
+          | tee logs/smoke.log
+
+    - name: Upload the libraries
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: robowork-natives-${{ needs.version.outputs.version }}-${{ needs.version.outputs.sha }}-linux
+        path: natives
+        if-no-files-found: error
+
+    - name: Upload the logs
+      if: always()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: robowork-natives-${{ needs.version.outputs.version }}-${{ needs.version.outputs.sha }}-linux-logs
+        path: logs
+
+  windows:
+    needs: version
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      V: ${{ needs.version.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      with:
+        persist-credentials: false
+
+    # MSVC with the Visual Studio generator, as MuJoCo's own windows-2025-msvc build. The official
+    # mujoco.dll uses the dynamic MSVC runtime too, and so does this one.
+    - name: Configure
+      run: |
+        cmake -S . -B build \
+          -DCMAKE_SYSTEM_VERSION="10.0.26100.0" \
+          -DMUJOCO_BUILD_EXAMPLES=OFF \
+          -DMUJOCO_BUILD_SIMULATE=OFF \
+          -DMUJOCO_BUILD_STUDIO=OFF \
+          -DMUJOCO_BUILD_TESTS=OFF \
+          -DMUJOCO_TEST_PYTHON_UTIL=OFF
+
+    - name: Build
+      run: cmake --build build --config Release --target mujoco hydrodynamics -- -m
+
+    - name: Collect the libraries
+      run: |
+        mkdir -p natives/Windows/mujoco/bin
+        cp "$(find build -name mujoco.dll -print -quit)" natives/Windows/mujoco/bin/
+        cp "$(find build -name robosim_hydrodynamics.dll -print -quit)" natives/Windows/mujoco/bin/
+        ls -l natives/Windows/mujoco/bin
+
+    - name: Smoke test
+      run: |
+        mkdir -p logs
+        ws="$(cygpath -m "${PWD}")"
+        lib="$(cygpath -m "$(find build -name mujoco.lib -print -quit)")"
+        cmake -S robowork/smoke -B build-smoke \
+          -DMUJOCO_INCLUDE_DIR="${ws}/include" \
+          -DMUJOCO_LIBRARY="${lib}"
+        cmake --build build-smoke --config Release
+        # the executable finds mujoco.dll through PATH; the plugin finds the loaded one by name
+        export PATH="${PWD}/natives/Windows/mujoco/bin:${PATH}"
+        "$(find build-smoke -name hydro_smoke.exe -print -quit)" \
+          natives/Windows/mujoco/bin/robosim_hydrodynamics.dll robowork/smoke/hydro_smoke.xml 2>&1 \
+          | tee logs/smoke.log
+
+    - name: Upload the libraries
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: robowork-natives-${{ needs.version.outputs.version }}-${{ needs.version.outputs.sha }}-windows
+        path: natives
+        if-no-files-found: error
+
+    - name: Upload the logs
+      if: always()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: robowork-natives-${{ needs.version.outputs.version }}-${{ needs.version.outputs.sha }}-windows-logs
+        path: logs
