@@ -276,11 +276,15 @@ cc_library(
         "engine_derivative.c",
         "engine_metric.c",
         "engine_passive.c",
+        # RoboWork: plugin passive velocity derivative (fork change 15)
+        "engine_plugin_deriv.c",
     ],
     hdrs = [
         "engine_derivative.h",
         "engine_metric.h",
         "engine_passive.h",
+        # RoboWork: plugin passive velocity derivative (fork change 15)
+        "engine_plugin_deriv.h",
     ],
     conlyopts = _C_CONLYOPTS + ["-std=c11"],
     copts = [

@@ -1388,6 +1388,10 @@ typedef struct mjpPlugin_ {
 
   // bounding box of implicit surface
   void (*sdf_aabb)(mjtNum aabb[6], const mjtNum* attributes);
+
+  // RoboWork: plugin passive velocity derivative (fork change 15)
+  // called by mjd_passive_vel to add d qfrc_passive / d qvel to qDeriv (optional)
+  void (*passive_dvel)(const mjModel* m, mjData* d, int instance);
 } mjpPlugin;
 typedef struct mjSDF_ {
   const mjpPlugin** plugin;
@@ -4400,6 +4404,7 @@ void mjd_inverseFD(const mjModel* m, mjData* d, mjtNum eps, mjtBool flg_actuatio
 void mjd_subQuat(const mjtNum qa[4], const mjtNum qb[4], mjtNum Da[9], mjtNum Db[9]);
 void mjd_quatIntegrate(const mjtNum vel[3], mjtNum scale,
                        mjtNum Dquat[9], mjtNum Dvel[9], mjtNum Dscale[3]);
+void mjd_addBodyVelDeriv(const mjModel* m, mjData* d, int body, const mjtNum D[36]);
 void mjp_defaultPlugin(mjpPlugin* plugin);
 int mjp_registerPlugin(const mjpPlugin* plugin);
 int mjp_pluginCount(void);

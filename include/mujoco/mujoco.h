@@ -1542,6 +1542,13 @@ MJAPI void mjd_subQuat(const mjtNum qa[4], const mjtNum qb[4], mjtNum Da[9], mjt
 MJAPI void mjd_quatIntegrate(const mjtNum vel[3], mjtNum scale,
                              mjtNum Dquat[9], mjtNum Dvel[9], mjtNum Dscale[3]);
 
+// RoboWork: plugin passive velocity derivative (fork change 15)
+
+// Add J' * D * J to qDeriv, where J is the 6 x nv com Jacobian of body with rows [jacp; jacr]
+// and D = d [force; torque] / d [com velocity; angular velocity], 6x6, in the world frame.
+// Symmetrizes D under implicitfast, except for free rigid bodies. For mjpPlugin.passive_dvel.
+MJAPI void mjd_addBodyVelDeriv(const mjModel* m, mjData* d, int body, const mjtNum D[36]);
+
 
 //---------------------------------- Plugins -------------------------------------------------------
 

@@ -68,6 +68,9 @@ mujoco_test(
 )
 add_dependencies(engine_plugin_test actuator sensor sdf_plugin)
 
+# RoboWork: plugin passive velocity derivative (fork change 15)
+mujoco_test(engine_plugin_deriv_test)
+
 mujoco_test(engine_passive_test)
 
 mujoco_test(engine_print_test)

@@ -4169,6 +4169,18 @@ All outputs are optional.
 
 *Nullable:* ``Dquat``, ``Dvel``, ``Dscale``
 
+.. _mjd_addBodyVelDeriv:
+
+`mjd_addBodyVelDeriv <#mjd_addBodyVelDeriv>`__
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. mujoco-include:: mjd_addBodyVelDeriv
+
+Add J' * D * J to qDeriv, where J is the 6 x nv com Jacobian of body with rows [jacp; jacr]
+and D = d [force; torque] / d [com velocity; angular velocity], 6x6, in the world frame.
+
+Symmetrizes D under implicitfast, except for free rigid bodies. For mjpPlugin.passive_dvel.
+
 .. _Signeddistancefunction:
 
 Signed Distance Functions

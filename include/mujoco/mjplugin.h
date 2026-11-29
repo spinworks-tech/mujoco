@@ -176,6 +176,10 @@ typedef struct mjpPlugin_ {
 
   // bounding box of implicit surface
   void (*sdf_aabb)(mjtNum aabb[6], const mjtNum* attributes);
+
+  // RoboWork: plugin passive velocity derivative (fork change 15)
+  // called by mjd_passive_vel to add d qfrc_passive / d qvel to qDeriv (optional)
+  void (*passive_dvel)(const mjModel* m, mjData* d, int instance);
 } mjpPlugin;
 
 typedef struct mjSDF_ {

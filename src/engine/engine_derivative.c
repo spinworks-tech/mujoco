@@ -26,6 +26,8 @@
 #include "engine/engine_inline.h"
 #include "engine/engine_memory.h"
 #include "engine/engine_passive.h"
+// RoboWork: plugin passive velocity derivative (fork change 15)
+#include "engine/engine_plugin_deriv.h"
 #include "engine/engine_sleep.h"
 #include "engine/engine_support.h"
 #include "engine/engine_util_blas.h"
@@ -4506,6 +4508,9 @@ void mjd_passive_vel(const mjModel* m, mjData* d) {
       }
     }
   }
+
+  // RoboWork: plugin passive velocity derivative (fork change 15)
+  mjd_pluginPassive_vel(m, d);
 
   // disabled: nothing to add
   if (mjDISABLED(mjDSBL_DAMPER)) {

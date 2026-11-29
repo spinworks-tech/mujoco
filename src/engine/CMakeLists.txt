@@ -68,6 +68,9 @@ set(MUJOCO_ENGINE_SRCS
     engine_passive.h
     engine_plugin.cc
     engine_plugin.h
+    # RoboWork: plugin passive velocity derivative (fork change 15)
+    engine_plugin_deriv.c
+    engine_plugin_deriv.h
     engine_print.c
     engine_print.h
     engine_ray.c
