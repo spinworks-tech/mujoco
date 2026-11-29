@@ -16,10 +16,10 @@
 // its instances (a body-level <plugin instance="..."/> in MJCF). It replaces MuJoCo's own fluid model
 // (opt.density and opt.viscosity stay 0) with the standard marine-vehicle model of Fossen,
 // "Handbook of Marine Craft Hydrodynamics and Motion Control", for a flat water surface and a
-// constant current.
+// constant current, and with linear waves inside wave zones (see "Waves" below).
 //
 // Frames and notation
-//   World frame: +Z is up. The water surface is the plane z = surface.
+//   World frame: +Z is up. The calm water surface is the plane z = surface.
 //   Body frame:  the frame of the body that carries the plugin, rotation R = xmat (body to world),
 //                origin x = xpos. All forces are applied at x, so x is the reference point of the
 //                velocities below and the origin of the offsets in the config.
@@ -59,7 +59,31 @@
 //
 // All forces are computed from the velocity and pose of the current step and written into
 // qfrc_passive through mj_applyFT, so they act like MuJoCo's own passive forces: explicitly, with the
-// integrator's step. A stiff damping on a light body needs a time step below mass / (D_l + 2 * D_q * |nu|).
+// integrator's step.
+//
+// Velocity derivative (fork change 15). The plugin's passive_dvel adds the derivative of the velocity
+// part (effects 2 and 3) to qDeriv, which MuJoCo's implicit and implicitfast integrators use to solve
+// (M - h qDeriv) qacc = qfrc (h = opt.timestep, engine_forward.c, mj_implicitSkip): there a linear drag c
+// on a body of mass m is stable for any h c / m, and the step's steady state is the drag law's. Euler
+// and RK4 do not read qDeriv, so with them the forces stay explicit, and a stiff damping on a light
+// body needs a time step below mass / (D_l + 2 * D_q * |nu_r|). Per body, in the world frame and at the
+// body's centre of mass xipos, D = d[F; T_com] / d[v_com; omega], the derivative of the wrench of
+// effects 2 and 3 with respect to the velocity of the centre of mass and the angular velocity
+// (hydroVelocityDerivative, hydroComDerivative); mjd_addBodyVelDeriv adds J^T D J to qDeriv, with J
+// the body's centre-of-mass Jacobian. D is computed again from the current state, the same way compute
+// gets it. The water's velocity (the current and the orbital velocity of the waves) does not depend on
+// the body's, so it is held fixed; buoyancy and the Froude-Krylov force depend on the pose and the time
+// only and stay explicit.
+//
+// Waves. The attributes `waves` and `wave_zones` add linear (Airy) waves, each confined to a wave zone
+// (the model, the formulas and the layout of the numbers are in hydro_world.c, "Waves"). Where a wave zone
+// reaches the centre of buoyancy p, the waves change the three effects there:
+//   - the submerged fraction s uses the wave surface eta at p instead of `surface`;
+//   - the water's velocity v_c is the current plus the orbital velocity u_w of the waves at p;
+//   - the Froude-Krylov force F_FK = rho * V * s * a_w acts at p (a_w: the orbital acceleration at p),
+//     with its torque (R c) x F_FK about x.
+// Outside every wave zone (and in a zone that no wave names), and without the two attributes, the forces
+// are those of calm water, bit for bit.
 //
 // World mode. An instance that no body names and that sets only the water attributes (and `density`
 // explicitly) is a world instance: it acts on every moving body of the model and computes each body's
@@ -68,10 +92,11 @@
 // own is skipped by the world instance and keeps the per-body model above exactly.
 //
 // Memory and threads. An instance's parsed config lives in one block that init allocates and destroy
-// frees (a world instance's geometry cache is a second block, owned by the first). compute only reads
+// frees (its waves are a second block and a world instance's geometry cache a third, both owned by the
+// first; init's temporary lists of the wave numbers are freed before it returns). compute only reads
 // those blocks and the model, and writes only to the mjData it is given, so different mjData of one
-// model can be stepped from different threads. compute never allocates (mj_applyFT uses the mjData
-// stack).
+// model can be stepped from different threads; the same holds for passive_dvel. Neither allocates
+// (mj_applyFT and mjd_addBodyVelDeriv use the mjData stack).
 
 #include <stddef.h>
 #include <stdint.h>
@@ -89,8 +114,12 @@
 //   water (the same value on every instance that should see the same water; a world instance has only
 //   these, and must set density):
 //     density          kg/m^3  (one number, > 0, default 1000)
-//     surface          m       world height of the flat water surface (default 0)
+//     surface          m       world height of the calm water surface (default 0)
 //     current          m/s     world-frame water velocity, 3 numbers (default 0 0 0)
+//     waves                    7 numbers per wave: zone a [m] k [rad/m] omega [rad/s] dx dy phase [rad]
+//                              (default none: calm water); see hydro_world.c, "Waves"
+//     wave_zones               per zone: fade [m] nPieces, per piece nCorners x1 y1 ... [m], nEdges, per
+//                              edge x1 y1 x2 y2 [m] (default none); see hydro_world.c, "Waves"
 //   body:
 //     volume           m^3     displaced volume of the fully submerged body (>= 0, default 0: no buoyancy)
 //     buoyancy_center  m       centre of buoyancy in the body frame, 3 numbers (default 0 0 0)
@@ -99,13 +128,13 @@
 //     quadratic_damping 6 numbers >= 0: surge sway heave [N s^2/m^2], roll pitch yaw [N m s^2/rad^2]
 //     added_mass       6 numbers >= 0: surge sway heave [kg], roll pitch yaw [kg m^2]
 static const char* const kAttributes[] = {
-  "density", "surface", "current",
+  "density", "surface", "current", "waves", "wave_zones",
   "volume", "buoyancy_center", "height",
   "linear_damping", "quadratic_damping", "added_mass",
 };
 enum {
   kNumAttributes = sizeof(kAttributes) / sizeof(kAttributes[0]),
-  kNumWaterAttributes = 3,  // the first entries of kAttributes: density, surface, current
+  kNumWaterAttributes = 5,  // the first entries of kAttributes: density, surface, current, waves, wave_zones
 };
 
 // The parsed config of one plugin instance, and the bodies that use it. Allocated by init, stored in
@@ -120,6 +149,7 @@ typedef struct {
   mjtNum linear[6];
   mjtNum quadratic[6];
   mjtNum added_mass[6];
+  HydroWaves* waves;  // the waves, NULL for calm water
   HydroWorld* world;  // the geometry cache of a world instance, NULL for a per-body instance
   int nbody;
   int body[];  // ids of the bodies with m->body_plugin == instance (C99 flexible array member)
@@ -240,6 +270,64 @@ static int hydroReadNumbers(const mjModel* m, int instance, const char* key, int
   return 0;
 }
 
+// Reads the attribute `key` as a list of any length: *count receives the number of numbers and *values a
+// block that holds them, which the caller frees with mju_free (NULL for a missing or empty attribute).
+// Returns 0 on success and -1 on malformed text, after a warning that names the number at fault by its
+// place (the lists are long, so the text itself is not repeated).
+static int hydroReadList(const mjModel* m, int instance, const char* key, int* count, mjtNum** values) {
+  *count = 0;
+  *values = NULL;
+  const char* text = mj_getPluginConfig(m, instance, key);
+  if (!text) return 0;
+
+  // the numbers are the runs of characters between blanks
+  int n = 0;
+  for (const char* p = text; *p != '\0';) {
+    while (hydroIsSpace(*p)) p++;
+    if (*p == '\0') break;
+    n++;
+    while (*p != '\0' && !hydroIsSpace(*p)) p++;
+  }
+  if (n == 0) return 0;
+
+  mjtNum* list = (mjtNum*)mju_malloc(sizeof(mjtNum) * (size_t)n);
+  if (!list) {
+    mju_warning(HYDRO_PLUGIN_NAME " instance '%s': could not allocate memory", hydroInstanceName(m, instance));
+    return -1;
+  }
+  const char* p = text;
+  for (int i = 0; i < n; i++) {
+    while (hydroIsSpace(*p)) p++;
+    if (!hydroParseNumber(&p, list + i)) {
+      mju_warning(HYDRO_PLUGIN_NAME " instance '%s': attribute '%s': number %d of %d is not a finite number",
+                  hydroInstanceName(m, instance), key, i + 1, n);
+      mju_free(list);
+      return -1;
+    }
+  }
+  *count = n;
+  *values = list;
+  return 0;
+}
+
+// Reads the attributes `waves` and `wave_zones` into *waves (NULL for calm water). Returns 0 on success;
+// on failure it has written a warning that names the attribute and returns -1.
+static int hydroReadWaves(const mjModel* m, int instance, HydroWaves** waves) {
+  *waves = NULL;
+  int nwave, nzone;
+  mjtNum* wave;
+  mjtNum* zone;
+  if (hydroReadList(m, instance, "waves", &nwave, &wave) != 0) return -1;
+  if (hydroReadList(m, instance, "wave_zones", &nzone, &zone) != 0) {
+    mju_free(wave);
+    return -1;
+  }
+  const int result = hydroWavesCreate(wave, nwave, zone, nzone, hydroInstanceName(m, instance), waves);
+  mju_free(wave);
+  mju_free(zone);
+  return result;
+}
+
 static int hydroAllAtLeast(const mjtNum* values, int n, mjtNum minimum) {
   for (int i = 0; i < n; i++) {
     if (values[i] < minimum) return 0;
@@ -340,8 +428,102 @@ static mjtNum hydroAbs(mjtNum x) {
   return x < 0 ? -x : x;
 }
 
-// Adds the force and torque on one body to qfrc_passive.
-static void hydroApplyToBody(const mjModel* m, mjData* d, const HydroInstance* h, int body) {
+// The cross-product matrix [a]x of a, row-major: [a]x b = a x b.
+static void hydroCrossMatrix(mjtNum out[9], const mjtNum a[3]) {
+  out[0] = 0;     out[1] = -a[2]; out[2] = a[1];
+  out[3] = a[2];  out[4] = 0;     out[5] = -a[0];
+  out[6] = -a[1]; out[7] = a[0];  out[8] = 0;
+}
+
+// K = d tau / d nu_r: the derivative of the body-frame wrench of effects 2 and 3 (computed in
+// hydroApplyToBody) with respect to the relative velocity nu_r = [v_r; w_r]. Row-major 6 x 6, rows
+// [force; torque], columns [v_r; w_r]. Returns 1 when an entry is not zero.
+//   Damping (effect 2), on the diagonal:  d tau_k / d nu_k = -(D_l[k] + 2 D_q[k] |nu_k|)
+//     (d(|x| x)/dx = 2 |x|).
+//   Added mass (effect 3), by the product rule d(a x b) = da x b + a x db with da x b = -[b]x da, and
+//   da1 = A_v dv_r, da2 = A_w dw_r:
+//     F   = a1 x w_r              dF/dv_r   = -[w_r]x A_v            dF/dw_r   = [a1]x
+//     tau = a1 x v_r + a2 x w_r   dtau/dv_r = [a1]x - [v_r]x A_v    dtau/dw_r = [a2]x - [w_r]x A_w
+static int hydroVelocityDerivative(const HydroInstance* h, const mjtNum nu[6], mjtNum K[36]) {
+  const mjtNum* v = nu;
+  const mjtNum* w = nu + 3;
+  const mjtNum* av = h->added_mass;
+  const mjtNum* aw = h->added_mass + 3;
+  const mjtNum a1[3] = {av[0] * v[0], av[1] * v[1], av[2] * v[2]};
+  const mjtNum a2[3] = {aw[0] * w[0], aw[1] * w[1], aw[2] * w[2]};
+  mjtNum cross_w[9], cross_v[9], cross_a1[9], cross_a2[9];
+  hydroCrossMatrix(cross_w, w);
+  hydroCrossMatrix(cross_v, v);
+  hydroCrossMatrix(cross_a1, a1);
+  hydroCrossMatrix(cross_a2, a2);
+
+  for (int i = 0; i < 3; i++) {
+    for (int j = 0; j < 3; j++) {
+      K[6*i + j] = -cross_w[3*i + j] * av[j];
+      K[6*i + 3 + j] = cross_a1[3*i + j];
+      K[6*(3 + i) + j] = cross_a1[3*i + j] - cross_v[3*i + j] * av[j];
+      K[6*(3 + i) + 3 + j] = cross_a2[3*i + j] - cross_w[3*i + j] * aw[j];
+    }
+  }
+  for (int k = 0; k < 6; k++) {
+    K[7*k] -= h->linear[k] + 2 * h->quadratic[k] * hydroAbs(nu[k]);
+  }
+
+  for (int k = 0; k < 36; k++) {
+    if (K[k] != 0) return 1;
+  }
+  return 0;
+}
+
+// D = df/dV from K: the derivative of the world-frame wrench f = [F; T_com] at the centre of mass with
+// respect to V = [v_com; omega] (see "Velocity derivative" at the top of this file).
+// With R = xmat and r = xipos - xpos, the body frame origin moves with v_com + omega x (-r), so
+//   nu_r = T V - [R^T v_c; 0],   T = [R^T, R^T [r]x; 0, R^T]
+// (v_c, the water's velocity, does not depend on V). The wrench tau at x in the body frame is, at the
+// centre of mass in the world frame, F = R tau_F and T_com = R tau_T - r x F, that is f = T^T tau.
+// So D = T^T K T.
+static void hydroComDerivative(const mjtNum rot[9], const mjtNum r[3], const mjtNum K[36], mjtNum D[36]) {
+  mjtNum cross_r[9];
+  hydroCrossMatrix(cross_r, r);
+
+  // T, row-major; R^T[i][j] = rot[3*j + i]
+  mjtNum T[36];
+  for (int i = 0; i < 3; i++) {
+    for (int j = 0; j < 3; j++) {
+      mjtNum shift = 0;
+      for (int k = 0; k < 3; k++) shift += rot[3*k + i] * cross_r[3*k + j];
+      T[6*i + j] = rot[3*j + i];
+      T[6*i + 3 + j] = shift;
+      T[6*(3 + i) + j] = 0;
+      T[6*(3 + i) + 3 + j] = rot[3*j + i];
+    }
+  }
+
+  // KT = K T, then D = T^T KT
+  mjtNum KT[36];
+  for (int i = 0; i < 6; i++) {
+    for (int j = 0; j < 6; j++) {
+      mjtNum sum = 0;
+      for (int k = 0; k < 6; k++) sum += K[6*i + k] * T[6*k + j];
+      KT[6*i + j] = sum;
+    }
+  }
+  for (int i = 0; i < 6; i++) {
+    for (int j = 0; j < 6; j++) {
+      mjtNum sum = 0;
+      for (int k = 0; k < 6; k++) sum += T[6*k + i] * KT[6*k + j];
+      D[6*i + j] = sum;
+    }
+  }
+}
+
+// The water at one body, and the body's velocity relative to it: lever = R c (the centre of buoyancy p =
+// x + lever), *level the surface height at p, nu = nu_r ordered surge sway heave roll pitch yaw. Where a
+// wave zone reaches p, the wave surface there and the current plus the orbital velocity (orbital_accel:
+// the orbital acceleration at p); otherwise the calm surface and the current. Returns 1 in a wave zone
+// that moves the water at p, and 0 otherwise (orbital_accel is then not set).
+static int hydroRelativeVelocity(const mjModel* m, const mjData* d, const HydroInstance* h, int body,
+                                 mjtNum lever[3], mjtNum* level, mjtNum orbital_accel[3], mjtNum nu[6]) {
   const mjtNum* pos = d->xpos + 3*body;
   const mjtNum* rot = d->xmat + 9*body;
 
@@ -349,13 +531,34 @@ static void hydroApplyToBody(const mjModel* m, mjData* d, const HydroInstance* h
   mjtNum velocity[6];
   mj_objectVelocity(m, d, mjOBJ_XBODY, body, velocity, /*flg_local=*/1);
 
-  // nu_r: velocity relative to the water, ordered surge sway heave roll pitch yaw
-  mjtNum current[3], nu[6];
-  mju_mulMatTVec3(current, rot, h->current);
+  mju_mulMatVec3(lever, rot, h->center);
+  *level = h->surface;
+  mjtNum water[3], orbital[3];
+  int moving = 0;
+  if (h->waves) {
+    const mjtNum point[3] = {pos[0] + lever[0], pos[1] + lever[1], pos[2] + lever[2]};
+    moving = hydroWaveAt(h->waves, h->surface, d->time, point, level, NULL, orbital, orbital_accel);
+    if (moving) {
+      for (int k = 0; k < 3; k++) water[k] = h->current[k] + orbital[k];
+    }
+  }
+
+  mjtNum current[3];
+  mju_mulMatTVec3(current, rot, moving ? water : h->current);
   for (int k = 0; k < 3; k++) {
     nu[k] = velocity[3 + k] - current[k];
     nu[3 + k] = velocity[k];
   }
+  return moving;
+}
+
+// Adds the force and torque on one body to qfrc_passive.
+static void hydroApplyToBody(const mjModel* m, mjData* d, const HydroInstance* h, int body) {
+  const mjtNum* pos = d->xpos + 3*body;
+  const mjtNum* rot = d->xmat + 9*body;
+
+  mjtNum lever[3], level, orbital_accel[3], nu[6];
+  const int moving = hydroRelativeVelocity(m, d, h, body, lever, &level, orbital_accel, nu);
   const mjtNum* v = nu;      // v_r
   const mjtNum* w = nu + 3;  // w_r
 
@@ -383,15 +586,17 @@ static void hydroApplyToBody(const mjModel* m, mjData* d, const HydroInstance* h
   mju_mulMatVec3(world_torque, rot, torque);
 
   // buoyancy, in the world frame: the force at the centre of buoyancy, and its torque about the body
-  // frame origin, where the other forces act
+  // frame origin, where the other forces act; in a wave with the Froude-Krylov force
+  // rho V s a_w = -magnitude a_w, at the same point
   if (h->volume > 0) {
-    mjtNum lever[3];
-    mju_mulMatVec3(lever, rot, h->center);
-    mjtNum s = hydroSubmergedFraction(pos[2] + lever[2], h->surface, h->height);
+    mjtNum s = hydroSubmergedFraction(pos[2] + lever[2], level, h->height);
     mjtNum magnitude = -h->density * h->volume * s;
     mjtNum buoyancy[3] = {
       magnitude * m->opt.gravity[0], magnitude * m->opt.gravity[1], magnitude * m->opt.gravity[2]
     };
+    if (moving) {
+      for (int k = 0; k < 3; k++) buoyancy[k] -= magnitude * orbital_accel[k];
+    }
     mju_cross(cross, lever, buoyancy);
     for (int k = 0; k < 3; k++) {
       world_force[k] += buoyancy[k];
@@ -400,6 +605,23 @@ static void hydroApplyToBody(const mjModel* m, mjData* d, const HydroInstance* h
   }
 
   mj_applyFT(m, d, world_force, world_torque, pos, body, d->qfrc_passive);
+}
+
+// Adds the derivative of the velocity wrench of one body (effects 2 and 3) to qDeriv, see "Velocity
+// derivative" at the top of this file. Nothing when it is zero (no damping and no added mass).
+static void hydroBodyDerivative(const mjModel* m, mjData* d, const HydroInstance* h, int body) {
+  mjtNum lever[3], level, orbital_accel[3], nu[6];
+  (void)hydroRelativeVelocity(m, d, h, body, lever, &level, orbital_accel, nu);
+
+  mjtNum K[36];
+  if (!hydroVelocityDerivative(h, nu, K)) return;
+
+  const mjtNum* pos = d->xpos + 3*body;
+  const mjtNum* com = d->xipos + 3*body;
+  const mjtNum r[3] = {com[0] - pos[0], com[1] - pos[1], com[2] - pos[2]};
+  mjtNum D[36];
+  hydroComDerivative(d->xmat + 9*body, r, K, D);
+  mjd_addBodyVelDeriv(m, d, body, D);
 }
 
 
@@ -444,14 +666,17 @@ static int hydroInit(const mjModel* m, mjData* d, int instance) {
     mju_warning(HYDRO_PLUGIN_NAME " instance '%s': could not allocate memory", hydroInstanceName(m, instance));
     return -1;
   }
+  h->waves = NULL;
   h->world = NULL;
-  if (hydroReadConfig(m, instance, h) != 0) {
+  if (hydroReadConfig(m, instance, h) != 0 || hydroReadWaves(m, instance, &h->waves) != 0) {
     mju_free(h);
     return -1;
   }
   if (world_mode) {
-    h->world = hydroWorldCreate(m, instance, hydroInstanceName(m, instance), h->density, h->surface, h->current);
+    h->world = hydroWorldCreate(m, instance, hydroInstanceName(m, instance), h->density, h->surface, h->current,
+                                h->waves);
     if (!h->world) {  // hydroWorldCreate has written the warning
+      hydroWavesDestroy(h->waves);
       mju_free(h);
       return -1;
     }
@@ -470,6 +695,7 @@ static int hydroInit(const mjModel* m, mjData* d, int instance) {
 static void hydroDestroy(mjData* d, int instance) {
   HydroInstance* h = (HydroInstance*)d->plugin_data[instance];
   hydroWorldDestroy(h->world);
+  hydroWavesDestroy(h->waves);
   mju_free(h);
   d->plugin_data[instance] = 0;
 }
@@ -481,6 +707,17 @@ static void hydroCompute(const mjModel* m, mjData* d, int instance, int capabili
   if (h->world) hydroWorldCompute(m, d, h->world);
   for (int i = 0; i < h->nbody; i++) {  // none for a world instance
     hydroApplyToBody(m, d, h, h->body[i]);
+  }
+}
+
+// Called in every mjd_passive_vel (fork change 15), for example by the implicit integrators after
+// mj_passive with the same positions and velocities. Adds d qfrc_passive / d qvel of the velocity forces
+// to qDeriv.
+static void hydroPassiveDvel(const mjModel* m, mjData* d, int instance) {
+  const HydroInstance* h = (const HydroInstance*)d->plugin_data[instance];
+  if (h->world) hydroWorldDerivative(m, d, h->world);
+  for (int i = 0; i < h->nbody; i++) {  // none for a world instance
+    hydroBodyDerivative(m, d, h, h->body[i]);
   }
 }
 
@@ -497,6 +734,7 @@ void hydroRegisterPlugin(void) {
   plugin.destroy = hydroDestroy;
   plugin.reset = hydroReset;
   plugin.compute = hydroCompute;
+  plugin.passive_dvel = hydroPassiveDvel;
 
   mjp_registerPlugin(&plugin);
 }

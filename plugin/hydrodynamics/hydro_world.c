@@ -20,14 +20,21 @@
 //   visual-only geoms do not.
 //
 // What acts on one geom (g = opt.gravity, rho = water density, z = world height)
-//   V_sub  the volume of the geom under the plane z = surface, and c its centroid (see "Submerged
-//          volume" below).
+//   V_sub  the volume of the geom under the water surface, and c its centroid (see "Submerged volume"
+//          below). In calm water the surface is the plane z = surface. Where a wave zone reaches the
+//          geom origin p, it is the tangent plane of the wave surface at (p_x, p_y): the plane through
+//          (p_x, p_y, eta) with the normal (-d eta/dx, -d eta/dy, 1) (see "Waves" below).
 //   1. Buoyancy.  F_b = -rho * V_sub * g, at c. It points against gravity.
+//      In a wave also the Froude-Krylov force F_FK = rho * V_sub * a_w, at c, with a_w the orbital
+//      acceleration of the water at c: the pressure gradient of the undisturbed wave over the submerged
+//      volume (Newman, "Marine Hydrodynamics", 1977, ch. 6.15 and 6.18). The diffraction part of the
+//      exciting force and the radiation (the added mass's own inertia, wave damping) are not modelled.
 //   2. Drag and the added-mass Coriolis terms, from MuJoCo's own ellipsoid fluid model
 //      (engine_passive.c: mj_ellipsoidFluidModel, mj_addedMassForces, mj_viscousForces) with the
 //      viscosity term set to 0: the geom is replaced by the ellipsoid with the semi-axes of
 //      mju_geomSemiAxes (engine_util_misc.c), the velocity is the geom's velocity relative to the water
-//      (the current is subtracted), and the density is the water's. The coefficients (blunt, slender,
+//      (the water's velocity is subtracted: the current, plus the orbital velocity u_w at c in a wave),
+//      and the density is the water's. The coefficients (blunt, slender,
 //      angular drag, Kutta lift, Magnus lift) and the virtual mass and inertia are the geom's own
 //      geom_fluid when it has any (fluidshape="ellipsoid"). A geom without them gets MuJoCo's default
 //      coefficients and the virtual mass and inertia that MuJoCo's setFluid (engine_setconst.c) would
@@ -36,15 +43,26 @@
 //      All of it is scaled by the submerged fraction V_sub / V of the geom.
 //   The forces of the geoms of a body are summed and applied to the body once, with mj_applyFT.
 //
+// Velocity derivative (fork change 15). hydroWorldDerivative, called from the plugin's passive_dvel,
+// adds the derivative of effect 2 with respect to the body velocity to qDeriv, which the implicit and
+// implicitfast integrators solve with (see "Velocity derivative" in hydrodynamics.c). Per geom it is
+// the derivative of the same lift, drag and added-mass terms (written after mjd_ellipsoidFluid,
+// engine_derivative.c, from this file's force formulas), with the water density, the velocity of the
+// water and the submerged fraction held fixed, moved from the geom origin to the body's centre of mass;
+// the geoms of a body are summed and added once, with mjd_addBodyVelDeriv. Buoyancy and the
+// Froude-Krylov force depend on position and time only and stay explicit; a geom above the water adds
+// nothing.
+//
 // Submerged volume
 //   Sphere and ellipsoid: exact. The ellipsoid is the image of the unit ball under x = p + R S u, so the
-//   plane z = surface becomes a plane in u, the submerged part is a spherical cap, and the cap's
+//   plane of the surface becomes a plane in u, the submerged part is a spherical cap, and the cap's
 //   volume and centroid are closed forms: with h the signed distance of the plane from the ball's
 //   centre, volume fraction (2 + 3h - h^3) / 4 and centroid -3 (1 - h)^2 / (4 (2 - h)) along the normal.
 //   Box and mesh: exact for the polyhedron. A box is a polyhedron; a mesh is its convex hull (the hull
 //   MuJoCo collides with, from mesh_graph). The polyhedron is clipped by the plane and the volume and
 //   centroid are the sums of signed tetrahedra whose apex is on the plane: the cap that closes the
-//   clipped solid lies in the plane, so its tetrahedra have no volume and it need not be built.
+//   clipped solid lies in the plane, so its tetrahedra have no volume and it need not be built. A
+//   tilted plane (a wave) is clipped the same way in the plane's own frame (z along its normal).
 //   Cylinder and capsule: a fixed polyhedron approximates the shape (kSides sides, kRings rings per
 //   hemisphere), clipped the same way. The polyhedron is inscribed, so it is a little smaller than the
 //   shape; the submerged volume is the shape's volume times the clipped part of the polyhedron
@@ -53,9 +71,38 @@
 //   A geom that is wholly under or wholly above the surface is found with its bounding sphere and costs
 //   no clipping.
 //
-// Memory and threads. hydroWorldCreate allocates the cache of every geom once (the polyhedra too).
-// hydroWorldCompute allocates nothing, reads only the cache and the model, and writes only the mjData
-// it is given.
+// Waves (the attributes `waves` and `wave_zones`; the contract of the plan 2026-11-29 "implicit water
+// drag and waves", "Plugin wave config")
+//   Linear (Airy) deep-water waves, a sum of components, each confined to a wave zone (Newman, "Marine
+//   Hydrodynamics", 1977, ch. 6.2-6.3; DNV-RP-C205, 2010, sec. 3.2.2). For a point (x, y, z) at the
+//   time t (d->time) and the mean surface height s (`surface`):
+//     zone envelope  e = 0 outside all the zone's pieces (convex polygons); inside, with D the distance
+//                    from (x, y) to the nearest of the zone's boundary edges, u = clamp(D / fade, 0, 1)
+//                    and e = u^2 (3 - 2u). The zone's waves rise from 0 at its edge to their full
+//                    height at the distance `fade` inside it.
+//     phase          theta = k (dx x + dy y) - omega t + phi, per component (a, k, omega, (dx, dy), phi)
+//     elevation      eta = s + sum e a cos(theta)
+//     slope          grad eta = sum e (-a k sin(theta)) (dx, dy); the envelope's own gradient is left out
+//                    (it varies over one wavelength or more)
+//     depth decay    f = exp(k min(z - s, 0)); 1 above the mean surface
+//     velocity       u_w = sum e a omega f (dx cos(theta), dy cos(theta), sin(theta))
+//     acceleration   a_w = sum e a omega^2 f (dx sin(theta), dy sin(theta), -cos(theta))
+//   The sum runs once per geom for the surface (at the geom origin) and once more for the water's
+//   motion (at the centroid c) when the geom is under water, never per polyhedron vertex. Outside every
+//   wave zone (and in a zone that no wave names) none of this is used: the forces are those of calm
+//   water, bit for bit.
+//
+//   Layout of the numbers (MuJoCo world frame, separated by blanks):
+//     waves       7 per component: zone a k omega dx dy phi, with zone the 0-based index into
+//                 wave_zones and (dx, dy) the unit direction of travel
+//     wave_zones  per zone: fade nPieces, then per piece nCorners x1 y1 ... xn yn (convex,
+//                 counter-clockwise seen from +z), then nEdges, then per edge x1 y1 x2 y2 (the edges of
+//                 the pieces' union boundary)
+//
+// Memory and threads. hydroWorldCreate allocates the cache of every geom once (the polyhedra too), and
+// hydroWavesCreate the waves once. hydroWorldCompute, hydroWorldDerivative and hydroWaveAt allocate
+// nothing (mj_applyFT and mjd_addBodyVelDeriv use the mjData stack), read only the caches and the model,
+// and write only the mjData they are given or their outputs.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -105,15 +152,43 @@ struct HydroWorld {
   mjtNum density;
   mjtNum surface;
   mjtNum current[3];
+  const HydroWaves* waves;  // NULL for calm water; owned by the plugin instance
   int ngeom;
   HydroGeom* geom;        // ordered by body, in the same block as the world
+};
+
+// One wave component.
+typedef struct {
+  mjtNum amplitude;       // a [m]
+  mjtNum wavenumber;      // k [rad/m]
+  mjtNum frequency;       // omega [rad/s]
+  mjtNum direction[2];    // (dx, dy), the unit direction of travel in the world plane
+  mjtNum phase;           // phi [rad]
+} HydroWave;
+
+// One wave zone and its components. The arrays live in the block of the waves.
+typedef struct {
+  mjtNum fade;            // distance from the boundary at which the waves reach their full height [m]
+  mjtNum box[4];          // bounding box of the pieces: x min, y min, x max, y max
+  int npiece;
+  const int* ncorner;     // npiece corner counts
+  const mjtNum* corner;   // x y of every corner, piece after piece, counter-clockwise seen from +z
+  int nedge;
+  const mjtNum* edge;     // nedge x (x1 y1 x2 y2), the boundary of the pieces' union
+  int nwave;
+  const HydroWave* wave;  // the components of this zone, in the order of the attribute
+} HydroWaveZone;
+
+struct HydroWaves {
+  int nzone;
+  const HydroWaveZone* zone;  // in the same block as the waves
 };
 
 
 //---------------------------------- small math -----------------------------------------------------
 
-// No C library: the library is built freestanding, and MuJoCo's mju_sqrt, mju_sin and mju_pow are
-// macros for the C library, not exported functions.
+// No C library: the library is built freestanding, and MuJoCo's mju_sqrt, mju_sin, mju_cos, mju_exp and
+// mju_pow are macros for the C library, not exported functions.
 
 // Square root of x >= 0. The exponent of the first guess is halved in the bits of the double (within 4%
 // of the root), four Newton steps then converge to the last bit.
@@ -142,6 +217,334 @@ static mjtNum hydroFifthRoot(mjtNum q, mjtNum guess) {
 static mjtNum hydroMax(mjtNum a, mjtNum b) { return a > b ? a : b; }
 static mjtNum hydroMin(mjtNum a, mjtNum b) { return a < b ? a : b; }
 static mjtNum hydroAbs(mjtNum a) { return a < 0 ? -a : a; }
+
+// The cross-product matrix [a]x of a, row-major: [a]x b = a x b.
+static void hydroCrossMatrix(mjtNum out[9], const mjtNum a[3]) {
+  out[0] = 0;     out[1] = -a[2]; out[2] = a[1];
+  out[3] = a[2];  out[4] = 0;     out[5] = -a[0];
+  out[6] = -a[1]; out[7] = a[0];  out[8] = 0;
+}
+
+// cos(angle) and sin(angle), from MuJoCo's exported mju_axisAngle2Quat: the quaternion of the turn by
+// 2 * angle about z is (cos(angle), 0, 0, sin(angle)) (engine_util_spatial.c, which halves the angle
+// exactly and calls the C library's sin and cos, so the results are those of the C library that MuJoCo
+// was built with; the shipped macOS build calls its sincos, see README.md for the accuracy).
+static void hydroSinCos(mjtNum angle, mjtNum* sine, mjtNum* cosine) {
+  static const mjtNum z_axis[3] = {0, 0, 1};
+  mjtNum quat[4];
+  mju_axisAngle2Quat(quat, z_axis, 2 * angle);
+  *cosine = quat[0];
+  *sine = quat[3];
+}
+
+// 2^n for -1022 <= n <= 1023, made in the bits of the double.
+static mjtNum hydroPow2(int n) {
+  union { mjtNum d; uint64_t u; } bits;
+  bits.u = (uint64_t)(n + 1023) << 52;
+  return bits.d;
+}
+
+// e^x. The reduction of Cody and Waite, "Software Manual for the Elementary Functions", 1980, ch. 6:
+// x = n ln2 + r with n the integer nearest x / ln2 and |r| <= ln2 / 2, where ln2 is split into a high
+// part whose low 32 bits are 0 (so n * ln2_hi is exact for |n| < 2^20) and the rest (the constants of
+// fdlibm's e_exp.c). Then e^r by its Taylor series to the term r^13 / 13!, whose remainder is below
+// 6e-18 relative for |r| <= ln2 / 2, in Horner's form, and e^x = e^r 2^n with 2^n in two factors so
+// that each is a normal double down to the subnormal results. The error against the C library's exp is
+// measured in README.md.
+static mjtNum hydroExp(mjtNum x) {
+  static const mjtNum ln2_hi = 6.93147180369123816490e-01;
+  static const mjtNum ln2_lo = 1.90821492927058770002e-10;
+  static const mjtNum inv_ln2 = 1.44269504088896338700e+00;
+  static const mjtNum coef[14] = {
+    1.0, 1.0, 1.0 / 2, 1.0 / 6, 1.0 / 24, 1.0 / 120, 1.0 / 720, 1.0 / 5040, 1.0 / 40320, 1.0 / 362880,
+    1.0 / 3628800, 1.0 / 39916800, 1.0 / 479001600, 1.0 / 6227020800.0,
+  };
+  if (x != x) return x;      // NaN
+  if (x < -746) return 0;    // below half the smallest subnormal double
+  if (x > 710) x = 710;      // e^710 is already beyond the largest double: the product below is infinite
+  const mjtNum t = x * inv_ln2;
+  const int n = (int)(t < 0 ? t - 0.5 : t + 0.5);
+  const mjtNum r = (x - n * ln2_hi) - n * ln2_lo;
+  mjtNum p = coef[13];
+  for (int i = 12; i >= 0; i--) p = p * r + coef[i];
+  const int half = n / 2;  // n is in [-1076, 1024], so both factors are in [-538, 512]
+  return p * hydroPow2(half) * hydroPow2(n - half);
+}
+
+
+//---------------------------------- waves ----------------------------------------------------------
+
+// Twice the signed area of the polygon of n corners (x y pairs): positive when it is counter-clockwise.
+// The corners are taken relative to the first one, which keeps the rounding small far from the origin.
+static mjtNum hydroPolygonArea(const mjtNum* corner, int n) {
+  mjtNum area = 0;
+  for (int i = 1; i + 1 < n; i++) {
+    const mjtNum ax = corner[2 * i] - corner[0], ay = corner[2 * i + 1] - corner[1];
+    const mjtNum bx = corner[2 * i + 2] - corner[0], by = corner[2 * i + 3] - corner[1];
+    area += ax * by - ay * bx;
+  }
+  return area;
+}
+
+// Reads the count at number[*at] and moves *at behind it: a whole number of at least `least` and at most
+// `n` (no count can be larger than the numbers there are). Returns 0 on success and -1 when there is no
+// number left or it is not such a count.
+static int hydroReadCount(const mjtNum* number, int n, int* at, int least, int* count) {
+  if (*at >= n) return -1;
+  const mjtNum x = number[(*at)++];
+  if (!(x >= least && x <= n)) return -1;
+  const int whole = (int)x;
+  if (whole != x) return -1;
+  *count = whole;
+  return 0;
+}
+
+// Walks the numbers of `wave_zones`. Without `zones` it only checks them and counts the zones, pieces,
+// corners and edges; with `zones` it also fills them, taking the arrays from *ncorner, *corner and *edge
+// (and moving those on). Returns NULL on success, or the reason why the numbers are malformed, with
+// *nzone the index of the zone it is about.
+static const char* hydroWalkZones(const mjtNum* number, int n, int* nzone, int* npiece, int* ncorners,
+                                  int* nedges, HydroWaveZone* zones, int** ncorner, mjtNum** corner,
+                                  mjtNum** edge) {
+  *nzone = *npiece = *ncorners = *nedges = 0;
+  int at = 0;
+  while (at < n) {
+    HydroWaveZone* zone = zones ? zones + *nzone : NULL;
+    const mjtNum fade = number[at++];
+    if (!(fade > 0)) return "the fade length (its first number) must be greater than 0";
+    int pieces;
+    if (hydroReadCount(number, n, &at, 1, &pieces) != 0) {
+      return "the piece count (its second number) must be a whole number of at least 1";
+    }
+    if (zone) {
+      zone->fade = fade;
+      zone->npiece = pieces;
+      zone->ncorner = *ncorner;
+      zone->corner = *corner;
+      zone->box[0] = zone->box[2] = number[at + 1];
+      zone->box[1] = zone->box[3] = number[at + 2];
+    }
+    for (int p = 0; p < pieces; p++) {
+      int corners;
+      if (hydroReadCount(number, n, &at, 3, &corners) != 0) {
+        return "the corner count of a piece must be a whole number of at least 3";
+      }
+      if (at + 2 * corners > n) return "the numbers end inside the corners of a piece";
+      if (!(hydroPolygonArea(number + at, corners) > 0)) {
+        return "a piece is not counter-clockwise seen from +z (its signed area is not positive)";
+      }
+      if (zone) {
+        *(*ncorner)++ = corners;
+        for (int i = 0; i < corners; i++) {
+          const mjtNum x = number[at + 2 * i], y = number[at + 2 * i + 1];
+          zone->box[0] = hydroMin(zone->box[0], x);
+          zone->box[1] = hydroMin(zone->box[1], y);
+          zone->box[2] = hydroMax(zone->box[2], x);
+          zone->box[3] = hydroMax(zone->box[3], y);
+          *(*corner)++ = x;
+          *(*corner)++ = y;
+        }
+      }
+      at += 2 * corners;
+      *ncorners += corners;
+      (*npiece)++;
+    }
+    int edges;
+    if (hydroReadCount(number, n, &at, 1, &edges) != 0) {
+      return "the boundary edge count (behind the pieces) must be a whole number of at least 1";
+    }
+    if (at + 4 * edges > n) return "the numbers end inside the boundary edges";
+    if (zone) {
+      zone->nedge = edges;
+      zone->edge = *edge;
+      for (int i = 0; i < 4 * edges; i++) *(*edge)++ = number[at + i];
+    }
+    at += 4 * edges;
+    *nedges += edges;
+    (*nzone)++;
+  }
+  return NULL;
+}
+
+int hydroWavesCreate(const mjtNum* wave, int nwave, const mjtNum* zone, int nzone, const char* instance_name,
+                     HydroWaves** out) {
+  *out = NULL;
+
+  // the zones: checked and counted
+  int zones, pieces, corners, edges;
+  const char* reason = hydroWalkZones(zone, nzone, &zones, &pieces, &corners, &edges, NULL, NULL, NULL, NULL);
+  if (reason) {
+    mju_warning("robosim.hydrodynamics instance '%s': attribute 'wave_zones', zone %d: %s", instance_name,
+                zones, reason);
+    return -1;
+  }
+
+  // the components: 7 numbers each, the first the index of a zone; a wave of an amplitude of at least 0,
+  // a wavenumber and a frequency greater than 0, and a unit direction (a direction of another length
+  // would scale the wavenumber along it)
+  if (nwave % 7 != 0) {
+    mju_warning("robosim.hydrodynamics instance '%s': attribute 'waves' must hold 7 numbers per wave "
+                "(zone a k omega dx dy phase), got %d numbers", instance_name, nwave);
+    return -1;
+  }
+  const int ncomponent = nwave / 7;
+  for (int i = 0; i < ncomponent; i++) {
+    const mjtNum* w = wave + 7 * i;
+    const mjtNum index = w[0];
+    if (!(index >= 0 && index < zones) || (int)index != index) {
+      mju_warning("robosim.hydrodynamics instance '%s': attribute 'waves', wave %d: the zone index %g is not "
+                  "one of the %d zones of 'wave_zones'", instance_name, i, index, zones);
+      return -1;
+    }
+    const char* fault = NULL;
+    if (!(w[1] >= 0)) fault = "the amplitude a (its second number) must not be negative";
+    else if (!(w[2] > 0)) fault = "the wavenumber k (its third number) must be greater than 0";
+    else if (!(w[3] > 0)) fault = "the angular frequency omega (its fourth number) must be greater than 0";
+    if (fault) {
+      mju_warning("robosim.hydrodynamics instance '%s': attribute 'waves', wave %d (%g %g %g %g %g %g %g): %s",
+                  instance_name, i, w[0], w[1], w[2], w[3], w[4], w[5], w[6], fault);
+      return -1;
+    }
+    const mjtNum length = hydroSqrt(w[4] * w[4] + w[5] * w[5]);
+    if (!(hydroAbs(length - 1) <= 1e-6)) {
+      mju_warning("robosim.hydrodynamics instance '%s': attribute 'waves', wave %d: the direction (dx, dy) = "
+                  "(%.9g, %.9g) (its fifth and sixth numbers) is of length %.9g, it must be 1 within 1e-6",
+                  instance_name, i, w[4], w[5], length);
+      return -1;
+    }
+  }
+  if (ncomponent == 0) return 0;  // no waves: calm water
+
+  // one block: the waves, the zones, the components, the corners and edges, the corner counts
+  const size_t bytes = sizeof(HydroWaves) + sizeof(HydroWaveZone) * (size_t)zones +
+                       sizeof(HydroWave) * (size_t)ncomponent +
+                       sizeof(mjtNum) * (2 * (size_t)corners + 4 * (size_t)edges) + sizeof(int) * (size_t)pieces;
+  HydroWaves* waves = (HydroWaves*)mju_malloc(bytes);
+  if (!waves) {
+    mju_warning("robosim.hydrodynamics instance '%s': could not allocate memory", instance_name);
+    return -1;
+  }
+  HydroWaveZone* zone_list = (HydroWaveZone*)(waves + 1);
+  HydroWave* component = (HydroWave*)(zone_list + zones);
+  mjtNum* corner = (mjtNum*)(component + ncomponent);
+  mjtNum* edge = corner + 2 * corners;
+  int* ncorner = (int*)(edge + 4 * edges);
+  waves->nzone = zones;
+  waves->zone = zone_list;
+  hydroWalkZones(zone, nzone, &zones, &pieces, &corners, &edges, zone_list, &ncorner, &corner, &edge);
+
+  // the components, grouped by zone, each zone's in the order of the attribute
+  int next = 0;
+  for (int z = 0; z < zones; z++) {
+    zone_list[z].wave = component + next;
+    zone_list[z].nwave = 0;
+    for (int i = 0; i < ncomponent; i++) {
+      const mjtNum* w = wave + 7 * i;
+      if ((int)w[0] != z) continue;
+      HydroWave* c = component + next++;
+      c->amplitude = w[1];
+      c->wavenumber = w[2];
+      c->frequency = w[3];
+      c->direction[0] = w[4];
+      c->direction[1] = w[5];
+      c->phase = w[6];
+      zone_list[z].nwave++;
+    }
+  }
+  *out = waves;
+  return 0;
+}
+
+void hydroWavesDestroy(HydroWaves* waves) {
+  mju_free(waves);
+}
+
+// The envelope e of a zone at (x, y), see "Waves" at the top of this file.
+static mjtNum hydroEnvelope(const HydroWaveZone* zone, mjtNum x, mjtNum y) {
+  if (x < zone->box[0] || y < zone->box[1] || x > zone->box[2] || y > zone->box[3]) return 0;
+
+  // inside a piece: on the left of (or on) each of its edges, the pieces being convex and counter-clockwise
+  int inside = 0;
+  const mjtNum* corner = zone->corner;
+  for (int p = 0; p < zone->npiece && !inside; p++) {
+    const int n = zone->ncorner[p];
+    inside = 1;
+    for (int i = 0; i < n && inside; i++) {
+      const mjtNum* a = corner + 2 * i;
+      const mjtNum* b = corner + 2 * ((i + 1) % n);
+      if ((b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]) < 0) inside = 0;
+    }
+    corner += 2 * n;
+  }
+  if (!inside) return 0;
+
+  // the squared distance to the nearest boundary edge (a segment)
+  mjtNum nearest = -1;
+  for (int i = 0; i < zone->nedge; i++) {
+    const mjtNum* e = zone->edge + 4 * i;
+    const mjtNum ex = e[2] - e[0], ey = e[3] - e[1];
+    const mjtNum length2 = ex * ex + ey * ey;
+    mjtNum t = length2 > 0 ? ((x - e[0]) * ex + (y - e[1]) * ey) / length2 : 0;
+    t = hydroMin(hydroMax(t, 0), 1);
+    const mjtNum px = e[0] + t * ex - x, py = e[1] + t * ey - y;
+    const mjtNum distance2 = px * px + py * py;
+    if (nearest < 0 || distance2 < nearest) nearest = distance2;
+  }
+  if (nearest >= zone->fade * zone->fade) return 1;
+  const mjtNum u = hydroSqrt(nearest) / zone->fade;
+  return u * u * (3 - 2 * u);
+}
+
+int hydroWaveAt(const HydroWaves* waves, mjtNum surface, mjtNum time, const mjtNum point[3], mjtNum* elevation,
+                mjtNum slope[2], mjtNum velocity[3], mjtNum acceleration[3]) {
+  const mjtNum x = point[0], y = point[1];
+  const mjtNum depth = hydroMin(point[2] - surface, 0);  // the decay is 1 above the mean surface
+  const int kinematics = velocity || acceleration;
+
+  int reached = 0;
+  mjtNum height = 0, rise[2] = {0, 0}, speed[3] = {0, 0, 0}, accel[3] = {0, 0, 0};
+  for (int z = 0; z < waves->nzone; z++) {
+    const HydroWaveZone* zone = waves->zone + z;
+    if (zone->nwave == 0) continue;  // a zone that no wave names leaves the water calm
+    const mjtNum envelope = hydroEnvelope(zone, x, y);
+    if (!(envelope > 0)) continue;
+    reached = 1;
+    for (int i = 0; i < zone->nwave; i++) {
+      const HydroWave* w = zone->wave + i;
+      const mjtNum theta =
+          w->wavenumber * (w->direction[0] * x + w->direction[1] * y) - w->frequency * time + w->phase;
+      mjtNum sine, cosine;
+      hydroSinCos(theta, &sine, &cosine);
+      const mjtNum amplitude = envelope * w->amplitude;
+      height += amplitude * cosine;
+      const mjtNum steepness = -amplitude * w->wavenumber * sine;
+      rise[0] += steepness * w->direction[0];
+      rise[1] += steepness * w->direction[1];
+      if (kinematics) {
+        const mjtNum orbit = amplitude * w->frequency * hydroExp(w->wavenumber * depth);  // e a omega f
+        const mjtNum orbit_accel = orbit * w->frequency;                                // e a omega^2 f
+        speed[0] += orbit * w->direction[0] * cosine;
+        speed[1] += orbit * w->direction[1] * cosine;
+        speed[2] += orbit * sine;
+        accel[0] += orbit_accel * w->direction[0] * sine;
+        accel[1] += orbit_accel * w->direction[1] * sine;
+        accel[2] -= orbit_accel * cosine;
+      }
+    }
+  }
+  if (!reached) return 0;
+
+  if (elevation) *elevation = surface + height;
+  if (slope) {
+    slope[0] = rise[0];
+    slope[1] = rise[1];
+  }
+  for (int k = 0; k < 3; k++) {
+    if (velocity) velocity[k] = speed[k];
+    if (acceleration) acceleration[k] = accel[k];
+  }
+  return 1;
+}
 
 
 //---------------------------------- polyhedra ------------------------------------------------------
@@ -324,18 +727,19 @@ static mjtNum hydroMoments(const mjtNum* vert, const int* face, int nface, mjtNu
   return volume;
 }
 
-// Clips the polyhedron, placed at pos with orientation rot (row-major), by the plane z = surface and
-// keeps the part below it. Returns its volume; `moment` receives the volume-weighted centroid relative
-// to the apex A = (pos_x, pos_y, surface): the centroid is A + moment / volume.
+// Clips the polyhedron by a plane and keeps the part below it, in the plane's frame: z along the plane's
+// normal, the apex A on the plane under the geom origin, `rot` (row-major) the geom's orientation in that
+// frame and `lift` the height of the geom origin above the plane (so the origin is at (0, 0, lift)).
+// Returns the volume of the part; `moment` receives its volume-weighted centroid relative to A, in the
+// plane's frame: the centroid is A + moment / volume. For the plane z = surface the frame is the world's,
+// rot = geom_xmat, lift = pos_z - surface and A = (pos_x, pos_y, surface).
 //
 // Each face is clipped as a polygon (Sutherland-Hodgman) and fanned into triangles; the signed
 // tetrahedron of each triangle with the apex A is summed. A is on the plane, so the cap polygon of the
 // clipped solid, which lies in the plane, adds nothing and is never built.
-static mjtNum hydroClip(const HydroGeom* g, const mjtNum pos[3], const mjtNum rot[9], mjtNum surface,
-                        mjtNum moment[3]) {
+static mjtNum hydroClip(const HydroGeom* g, const mjtNum rot[9], mjtNum lift, mjtNum moment[3]) {
   mjtNum volume = 0;
   moment[0] = moment[1] = moment[2] = 0;
-  const mjtNum lift = pos[2] - surface;  // height of the geom origin above the plane = of A below it
 
   for (int f = 0; f < g->nface; f++) {
     // the corners relative to A; the z coordinate is the height above the plane
@@ -378,6 +782,27 @@ static mjtNum hydroClip(const HydroGeom* g, const mjtNum pos[3], const mjtNum ro
 
 //---------------------------------- submerged volume -----------------------------------------------
 
+// The part of the ellipsoid geom g (x = pos + R S u, u in the unit ball) under a plane whose height
+// above the geom origin is -height and whose unit normal n becomes w.u in u: w_i = S_i (R^T n)_i. The
+// part under it is the cap {w.u / |w| <= h} of the unit ball, with h = -height / |w|. Returns its volume
+// and writes its centroid in the world frame.
+static mjtNum hydroEllipsoidCap(const HydroGeom* g, const mjtNum pos[3], const mjtNum rot[9], const mjtNum w[3],
+                                mjtNum height, mjtNum centroid[3]) {
+  const mjtNum norm = mju_norm3(w);
+  const mjtNum h = -height / norm;
+  if (h <= -1) return 0;
+  if (h >= 1) {  // the ellipsoid is tilted so that all of it is under the plane although the bound is not
+    for (int k = 0; k < 3; k++) centroid[k] = pos[k];
+    return g->volume;
+  }
+  const mjtNum along = -3 * (1 - h) * (1 - h) / (4 * (2 - h));  // centroid of the cap along n
+  const mjtNum u[3] = {along * w[0] / norm, along * w[1] / norm, along * w[2] / norm};
+  const mjtNum su[3] = {g->axes[0] * u[0], g->axes[1] * u[1], g->axes[2] * u[2]};
+  mju_mulMatVec3(centroid, rot, su);
+  mju_addTo3(centroid, pos);
+  return g->volume * (2 + 3 * h - h * h * h) / 4;
+}
+
 // The part of geom g under the plane z = surface, for the geom at pos with orientation rot. Returns its
 // volume (0 when none of the geom is under the surface) and writes its centroid in the world frame.
 static mjtNum hydroSubmerged(const HydroGeom* g, const mjtNum pos[3], const mjtNum rot[9], mjtNum surface,
@@ -392,30 +817,68 @@ static mjtNum hydroSubmerged(const HydroGeom* g, const mjtNum pos[3], const mjtN
   }
 
   if (g->nface == 0) {
-    // ellipsoid: x = pos + R S u, the plane is w.u = -height with w_i = S_i R[2][i]. The part under it
-    // is the cap {n.u <= h} of the unit ball, with n = w/|w| and h = -height/|w|.
+    // ellipsoid: n = e_z, so w_i = S_i R[2][i]
     const mjtNum w[3] = {g->axes[0] * rot[6], g->axes[1] * rot[7], g->axes[2] * rot[8]};
-    const mjtNum norm = mju_norm3(w);
-    const mjtNum h = -height / norm;
-    if (h <= -1) return 0;
-    if (h >= 1) {  // the ellipsoid is tilted so that all of it is under the plane although the bound is not
-      for (int k = 0; k < 3; k++) centroid[k] = pos[k];
-      return g->volume;
-    }
-    const mjtNum along = -3 * (1 - h) * (1 - h) / (4 * (2 - h));  // centroid of the cap along n
-    const mjtNum u[3] = {along * w[0] / norm, along * w[1] / norm, along * w[2] / norm};
-    const mjtNum su[3] = {g->axes[0] * u[0], g->axes[1] * u[1], g->axes[2] * u[2]};
-    mju_mulMatVec3(centroid, rot, su);
-    mju_addTo3(centroid, pos);
-    return g->volume * (2 + 3 * h - h * h * h) / 4;
+    return hydroEllipsoidCap(g, pos, rot, w, height, centroid);
   }
 
   mjtNum moment[3];
-  const mjtNum clipped = hydroClip(g, pos, rot, surface, moment);
+  const mjtNum clipped = hydroClip(g, rot, pos[2] - surface, moment);
   if (!(clipped > 0)) return 0;
   centroid[0] = pos[0] + moment[0] / clipped;
   centroid[1] = pos[1] + moment[1] / clipped;
   centroid[2] = surface + moment[2] / clipped;
+  return g->volume * clipped / g->poly_volume;
+}
+
+// The part of geom g under the tangent plane of a wave surface at the geom origin: the plane through
+// (pos_x, pos_y, elevation) with the normal (-slope_x, -slope_y, 1). Returns its volume and writes its
+// centroid in the world frame, as hydroSubmerged, which is this function for a slope of 0 (that function
+// is kept for calm water, whose forces must stay those of before the waves bit for bit).
+static mjtNum hydroSubmergedTilted(const HydroGeom* g, const mjtNum pos[3], const mjtNum rot[9],
+                                   mjtNum elevation, const mjtNum slope[2], mjtNum centroid[3]) {
+  // the unit normal n of the plane; the geom origin is above (pos_x, pos_y, elevation), so its height
+  // above the plane is (pos_z - elevation) n_z
+  const mjtNum scale = 1 / hydroSqrt(1 + slope[0] * slope[0] + slope[1] * slope[1]);
+  const mjtNum n[3] = {-slope[0] * scale, -slope[1] * scale, scale};
+  const mjtNum height = (pos[2] - elevation) * n[2];
+  if (height >= g->bound) return 0;
+
+  if (height <= -g->bound) {  // wholly under: the geom's volume, at its centroid
+    mju_mulMatVec3(centroid, rot, g->center);
+    mju_addTo3(centroid, pos);
+    return g->volume;
+  }
+
+  if (g->nface == 0) {
+    mjtNum local[3];  // n in the geom frame
+    mju_mulMatTVec3(local, rot, n);
+    const mjtNum w[3] = {g->axes[0] * local[0], g->axes[1] * local[1], g->axes[2] * local[2]};
+    return hydroEllipsoidCap(g, pos, rot, w, height, centroid);
+  }
+
+  // polyhedron: clipped in the plane's frame, the rotation P that takes e_z to n (Rodrigues' formula for
+  // the turn about e_z x n = (-n_y, n_x, 0): P = I + [v]x + [v]x^2 / (1 + n_z)); n_z > 0, so 1 + n_z > 1
+  const mjtNum c = 1 + n[2];
+  const mjtNum plane[9] = {
+    1 - n[0] * n[0] / c, -n[0] * n[1] / c,    n[0],
+    -n[0] * n[1] / c,    1 - n[1] * n[1] / c, n[1],
+    -n[0],               -n[1],               n[2],
+  };
+  mjtNum turned[9];  // P^T R: the geom's orientation in the plane's frame
+  for (int i = 0; i < 3; i++) {
+    for (int j = 0; j < 3; j++) {
+      turned[3 * i + j] = plane[i] * rot[j] + plane[3 + i] * rot[3 + j] + plane[6 + i] * rot[6 + j];
+    }
+  }
+  mjtNum moment[3];
+  const mjtNum clipped = hydroClip(g, turned, height, moment);
+  if (!(clipped > 0)) return 0;
+
+  // centroid = A + P moment / volume, with A = pos - height n the foot of the geom origin on the plane
+  const mjtNum offset[3] = {moment[0] / clipped, moment[1] / clipped, moment[2] / clipped};
+  mju_mulMatVec3(centroid, plane, offset);
+  for (int k = 0; k < 3; k++) centroid[k] += pos[k] - height * n[k];
   return g->volume * clipped / g->poly_volume;
 }
 
@@ -585,6 +1048,132 @@ static void hydroViscousForces(const mjtNum lvel[6], mjtNum density, const mjtNu
   }
 }
 
+// The derivatives of the forces above with respect to lvel, in the layout of mjd_ellipsoidFluid
+// (engine_derivative.c): B is row-major 6 x 6, rows [torque; force] like lfrc, columns [angular;
+// linear] like lvel. Written for this plugin from the formulas of hydroAddedMassForces and
+// hydroViscousForces, with the same intermediate values; w is the angular and u the linear velocity,
+// [x]x the cross-product matrix, I the identity.
+
+// Sets B to the derivative of hydroAddedMassForces. With p = rho vmass u and L = rho vinertia w
+// (elementwise) and d(a x b) = da x b + a x db, da x b = -[b]x da:
+//   force  p x w           d/dw = [p]x                            d/du = -[w]x diag(rho vmass)
+//   torque p x u + L x w   d/dw = [L]x - [w]x diag(rho vinertia)   d/du = [p]x - [u]x diag(rho vmass)
+static void hydroAddedMassDerivative(const mjtNum lvel[6], mjtNum density, const mjtNum vmass[3],
+                                     const mjtNum vinertia[3], mjtNum B[36]) {
+  const mjtNum* ang_vel = lvel;
+  const mjtNum* lin_vel = lvel + 3;
+  const mjtNum lin_mom[3] = {
+    density * vmass[0] * lin_vel[0], density * vmass[1] * lin_vel[1], density * vmass[2] * lin_vel[2]
+  };
+  const mjtNum ang_mom[3] = {
+    density * vinertia[0] * ang_vel[0], density * vinertia[1] * ang_vel[1], density * vinertia[2] * ang_vel[2]
+  };
+  mjtNum cross_w[9], cross_u[9], cross_p[9], cross_l[9];
+  hydroCrossMatrix(cross_w, ang_vel);
+  hydroCrossMatrix(cross_u, lin_vel);
+  hydroCrossMatrix(cross_p, lin_mom);
+  hydroCrossMatrix(cross_l, ang_mom);
+
+  for (int i = 0; i < 3; i++) {
+    for (int j = 0; j < 3; j++) {
+      B[6*i + j] = cross_l[3*i + j] - cross_w[3*i + j] * density * vinertia[j];
+      B[6*i + 3 + j] = cross_p[3*i + j] - cross_u[3*i + j] * density * vmass[j];
+      B[6*(3 + i) + j] = cross_p[3*i + j];
+      B[6*(3 + i) + 3 + j] = -cross_w[3*i + j] * density * vmass[j];
+    }
+  }
+}
+
+// Adds the derivative of hydroViscousForces to B.
+//   Magnus lift   c_m w x u, c_m = magnus rho V        d/dw = -c_m [u]x        d/du = c_m [w]x
+//   angular drag  -rho |q| w, q = c w (elementwise) with c_k = angular II_k + slender (I_max - II_k)
+//                                                       d/dw = -rho (|q| I + w (c q)^T / |q|)
+//   With v = u / |u| the unit velocity, n = norm (= (a, b, c) v elementwise; n . v = 1), C = cos_alpha
+//   and m = (a, b, c) n elementwise: A_proj, n and C depend on v only, and
+//     |u| dA_proj/du = A_proj (C m - n)^T                    (A_proj = pi d_max^2 sqrt(proj_num proj_denom))
+//     |u| dn/du = diag(a, b, c) + n v^T - 2 n n^T,  |u| d(C A_proj)/du = C A_proj (3 n - C m - 2 v)^T
+//   blunt and slender drag  -rho |u| k u, k = A_proj blunt + slender (A_max - A_proj)
+//     d/du = -rho |u| (k (I + v v^T) + (blunt - slender) A_proj v (C m - n)^T)
+//   Kutta lift  (n x u) x u scaled by kappa = kutta rho C A_proj, = kappa (u (n . u) - n |u|^2)
+//     d/du = kappa |u| (I + 2 v n^T - 2 n v^T - diag(a, b, c) + (v - n) (n - C m - v)^T)
+//   At |u| <= mjMINVAL hydroViscousForces sets v = 0 and its linear terms vanish with u, so they add
+//   nothing.
+static void hydroViscousDerivative(const mjtNum lvel[6], mjtNum density, const mjtNum size[3],
+                                   const mjtNum coef[5], mjtNum B[36]) {
+  const mjtNum blunt = coef[0], slender = coef[1], angular = coef[2], kutta = coef[3], magnus = coef[4];
+  const mjtNum* ang_vel = lvel;
+  const mjtNum* lin_vel = lvel + 3;
+  const mjtNum volume = 4.0 / 3.0 * mjPI * size[0] * size[1] * size[2];
+  const mjtNum d_max = hydroMax(hydroMax(size[0], size[1]), size[2]);
+  const mjtNum d_min = hydroMin(hydroMin(size[0], size[1]), size[2]);
+  const mjtNum d_mid = size[0] + size[1] + size[2] - d_max - d_min;
+  const mjtNum A_max = mjPI * d_max * d_mid;
+
+  // Magnus lift
+  const mjtNum magnus_coef = magnus * density * volume;
+  mjtNum cross_w[9], cross_u[9];
+  hydroCrossMatrix(cross_w, ang_vel);
+  hydroCrossMatrix(cross_u, lin_vel);
+  for (int i = 0; i < 3; i++) {
+    for (int j = 0; j < 3; j++) {
+      B[6*(3 + i) + j] -= magnus_coef * cross_u[3*i + j];
+      B[6*(3 + i) + 3 + j] += magnus_coef * cross_w[3*i + j];
+    }
+  }
+
+  // angular drag
+  const mjtNum I_max = 8.0 / 15.0 * mjPI * d_mid * (d_max * d_max) * (d_max * d_max);
+  mjtNum mom_coef[3], mom_visc[3];
+  for (int k = 0; k < 3; k++) {
+    const mjtNum II = hydroMaxMoment(size, k);
+    mom_coef[k] = angular * II + slender * (I_max - II);
+    mom_visc[k] = ang_vel[k] * mom_coef[k];
+  }
+  const mjtNum mom = mju_norm3(mom_visc);
+  const mjtNum inv_mom = mom > mjMINVAL ? 1.0 / mom : 0.0;
+  for (int i = 0; i < 3; i++) {
+    for (int j = 0; j < 3; j++) {
+      B[6*i + j] -= density * ang_vel[i] * mom_coef[j] * mom_visc[j] * inv_mom;
+    }
+    B[7*i] -= density * mom;
+  }
+
+  // the linear terms, with the intermediate values of hydroViscousForces
+  const mjtNum speed = mju_norm3(lin_vel);
+  if (!(speed > mjMINVAL)) return;
+  const mjtNum inv_speed = 1.0 / speed;
+  const mjtNum v[3] = {lin_vel[0] * inv_speed, lin_vel[1] * inv_speed, lin_vel[2] * inv_speed};
+  const mjtNum inv_dmax = d_max > mjMINVAL ? 1.0 / d_max : 0.0;
+  const mjtNum s[3] = {size[0] * inv_dmax, size[1] * inv_dmax, size[2] * inv_dmax};
+  const mjtNum a_raw = (s[1] * s[2]) * (s[1] * s[2]);
+  const mjtNum b_raw = (s[2] * s[0]) * (s[2] * s[0]);
+  const mjtNum c_raw = (s[0] * s[1]) * (s[0] * s[1]);
+  const mjtNum proj_num = a_raw * v[0] * v[0] + b_raw * v[1] * v[1] + c_raw * v[2] * v[2];
+  const mjtNum inv_proj_num = proj_num > mjMINVAL ? 1.0 / proj_num : 0.0;
+  const mjtNum axis[3] = {a_raw * inv_proj_num, b_raw * inv_proj_num, c_raw * inv_proj_num};
+  const mjtNum proj_denom = axis[0] * axis[0] * v[0] * v[0] + axis[1] * axis[1] * v[1] * v[1] +
+                            axis[2] * axis[2] * v[2] * v[2];
+  const mjtNum A_proj = mjPI * d_max * d_max * hydroSqrt(proj_num * proj_denom);
+  const mjtNum norm[3] = {axis[0] * v[0], axis[1] * v[1], axis[2] * v[2]};
+  const mjtNum cos_alpha = proj_denom > mjMINVAL ? 1.0 / proj_denom : 0.0;
+
+  // e = C m - n, so |u| dA_proj/du = A_proj e^T, and the Kutta term's last factor n - C m - v = -e - v
+  mjtNum e[3];
+  for (int k = 0; k < 3; k++) e[k] = cos_alpha * axis[k] * norm[k] - norm[k];
+
+  const mjtNum drag_coef = A_proj * blunt + slender * (A_max - A_proj);
+  const mjtNum kappa = kutta * density * cos_alpha * A_proj;
+  for (int i = 0; i < 3; i++) {
+    for (int j = 0; j < 3; j++) {
+      const mjtNum identity = i == j ? 1 : 0;
+      const mjtNum drag = drag_coef * (identity + v[i] * v[j]) + (blunt - slender) * A_proj * v[i] * e[j];
+      const mjtNum lift = identity * (1 - axis[i]) + 2 * v[i] * norm[j] - 2 * norm[i] * v[j] -
+                          (v[i] - norm[i]) * (e[j] + v[j]);
+      B[6*(3 + i) + 3 + j] += speed * (kappa * lift - density * drag);
+    }
+  }
+}
+
 
 //---------------------------------- building the cache ---------------------------------------------
 
@@ -734,7 +1323,7 @@ static int hydroFillGeom(const mjModel* m, const char* instance_name, int geom, 
 }
 
 HydroWorld* hydroWorldCreate(const mjModel* m, int instance, const char* instance_name, mjtNum density,
-                             mjtNum surface, const mjtNum current[3]) {
+                             mjtNum surface, const mjtNum current[3], const HydroWaves* waves) {
   const int plugin_slot = m->plugin[instance];
 
   // first pass: how many geoms, vertices and faces
@@ -762,6 +1351,7 @@ HydroWorld* hydroWorldCreate(const mjModel* m, int instance, const char* instanc
   world->density = density;
   world->surface = surface;
   for (int k = 0; k < 3; k++) world->current[k] = current[k];
+  world->waves = waves;
   world->ngeom = ngeom;
   world->geom = (HydroGeom*)(world + 1);
   mjtNum* vert = (mjtNum*)(world->geom + ngeom);
@@ -793,26 +1383,63 @@ void hydroWorldDestroy(HydroWorld* world) {
 
 //---------------------------------- the forces -----------------------------------------------------
 
+// The submerged volume of one geom. When it is positive, also the centroid of the submerged part, whether
+// a wave zone moves the water there (`moving`, then with the orbital acceleration), and lvel, the geom's
+// velocity relative to the water ([angular; linear] in the geom frame): the current, plus the orbital
+// velocity in a wave. hydroGeomForces and hydroGeomDerivative both read the water through it.
+static mjtNum hydroGeomWater(const mjModel* m, const mjData* d, const HydroWorld* world, const HydroGeom* g,
+                             mjtNum centroid[3], int* moving, mjtNum orbital_accel[3], mjtNum lvel[6]) {
+  const mjtNum* pos = d->geom_xpos + 3 * g->geom;
+  const mjtNum* rot = d->geom_xmat + 9 * g->geom;
+
+  // the surface: the tangent plane of the waves at the geom origin, or the calm plane z = surface
+  mjtNum elevation, slope[2];
+  const int wavy = world->waves && hydroWaveAt(world->waves, world->surface, d->time, pos, &elevation, slope,
+                                               NULL, NULL);
+  const mjtNum submerged = wavy ? hydroSubmergedTilted(g, pos, rot, elevation, slope, centroid)
+                                : hydroSubmerged(g, pos, rot, world->surface, centroid);
+  if (!(submerged > 0)) return submerged;
+
+  // the orbital velocity and acceleration of the water at the centroid, where a wave zone reaches it
+  mjtNum orbital[3];
+  *moving = world->waves && hydroWaveAt(world->waves, world->surface, d->time, centroid, NULL, NULL,
+                                        orbital, orbital_accel);
+
+  // the velocity relative to the water
+  mjtNum lwater[3];
+  mj_objectVelocity(m, d, mjOBJ_GEOM, g->geom, lvel, /*flg_local=*/1);
+  if (*moving) {
+    const mjtNum water[3] = {world->current[0] + orbital[0], world->current[1] + orbital[1],
+                             world->current[2] + orbital[2]};
+    mju_mulMatTVec3(lwater, rot, water);
+  } else {
+    mju_mulMatTVec3(lwater, rot, world->current);
+  }
+  for (int k = 0; k < 3; k++) lvel[3 + k] -= lwater[k];
+  return submerged;
+}
+
 // Adds the force and torque of one geom to the sums of its body: `force` in the world frame, `torque`
 // in the world frame about the body's centre of mass `com`. Returns 1 when the geom is under water.
 static int hydroGeomForces(const mjModel* m, const mjData* d, const HydroWorld* world, const HydroGeom* g,
                            const mjtNum com[3], mjtNum force[3], mjtNum torque[3]) {
   const mjtNum* pos = d->geom_xpos + 3 * g->geom;
   const mjtNum* rot = d->geom_xmat + 9 * g->geom;
-
-  mjtNum centroid[3];
-  const mjtNum submerged = hydroSubmerged(g, pos, rot, world->surface, centroid);
+  mjtNum centroid[3], orbital_accel[3], lvel[6];
+  int moving = 0;
+  const mjtNum submerged = hydroGeomWater(m, d, world, g, centroid, &moving, orbital_accel, lvel);
   if (!(submerged > 0)) return 0;
 
-  // buoyancy, at the centroid of the submerged part
+  // buoyancy, at the centroid of the submerged part; in a wave with the Froude-Krylov force
+  // rho V_sub a_w = -lift a_w, at the same point
   const mjtNum lift = -world->density * submerged;
-  const mjtNum buoyancy[3] = {lift * m->opt.gravity[0], lift * m->opt.gravity[1], lift * m->opt.gravity[2]};
+  mjtNum buoyancy[3] = {lift * m->opt.gravity[0], lift * m->opt.gravity[1], lift * m->opt.gravity[2]};
+  if (moving) {
+    for (int k = 0; k < 3; k++) buoyancy[k] -= lift * orbital_accel[k];
+  }
 
   // drag and the added-mass terms, in the geom frame, on the velocity relative to the water
-  mjtNum lvel[6], lwater[3], lfrc[6] = {0, 0, 0, 0, 0, 0};
-  mj_objectVelocity(m, d, mjOBJ_GEOM, g->geom, lvel, /*flg_local=*/1);
-  mju_mulMatTVec3(lwater, rot, world->current);
-  for (int k = 0; k < 3; k++) lvel[3 + k] -= lwater[k];
+  mjtNum lfrc[6] = {0, 0, 0, 0, 0, 0};
   hydroAddedMassForces(lvel, world->density, g->vmass, g->vinertia, lfrc);
   hydroViscousForces(lvel, world->density, g->axes, g->coef, lfrc);
   const mjtNum fraction = g->scale * submerged / g->volume;
@@ -842,6 +1469,60 @@ static int hydroGeomForces(const mjModel* m, const mjData* d, const HydroWorld* 
   return 1;
 }
 
+// Adds to D the derivative of the drag, lift and added-mass forces of one geom (hydroGeomForces) with
+// respect to the velocity of its body, with the submerged volume and the water's velocity held fixed.
+// D is row-major 6 x 6, d[F; T_com] / d[v_com; omega] in the world frame with the torque about the
+// body's centre of mass `com`, as mjd_addBodyVelDeriv takes it. Returns 1 when the geom is under water.
+static int hydroGeomDerivative(const mjModel* m, const mjData* d, const HydroWorld* world, const HydroGeom* g,
+                               const mjtNum com[3], mjtNum D[36]) {
+  mjtNum centroid[3], orbital_accel[3], lvel[6];
+  int moving = 0;
+  const mjtNum submerged = hydroGeomWater(m, d, world, g, centroid, &moving, orbital_accel, lvel);
+  if (!(submerged > 0)) return 0;
+
+  // d lfrc / d lvel in the geom frame, scaled as hydroGeomForces scales lfrc
+  mjtNum B[36];
+  hydroAddedMassDerivative(lvel, world->density, g->vmass, g->vinertia, B);
+  hydroViscousDerivative(lvel, world->density, g->axes, g->coef, B);
+  const mjtNum fraction = g->scale * submerged / g->volume;
+
+  // lvel = G [v_com; omega] with R the geom's rotation and r = pos - com: omega_l = R^T omega and
+  // u_l = R^T (v_com + omega x r) = R^T v_com - R^T [r]x omega. The wrench at the centre of mass is
+  // F = R f_l, T_com = R tau_l + r x R f_l, which is G^T lfrc, so D += G^T (fraction B) G.
+  const mjtNum* pos = d->geom_xpos + 3 * g->geom;
+  const mjtNum* rot = d->geom_xmat + 9 * g->geom;
+  const mjtNum r[3] = {pos[0] - com[0], pos[1] - com[1], pos[2] - com[2]};
+  mjtNum cross_r[9];
+  hydroCrossMatrix(cross_r, r);
+  mjtNum G[36];
+  for (int i = 0; i < 3; i++) {
+    for (int j = 0; j < 3; j++) {
+      mjtNum lever = 0;
+      for (int k = 0; k < 3; k++) lever += rot[3*k + i] * cross_r[3*k + j];
+      G[6*i + j] = 0;
+      G[6*i + 3 + j] = rot[3*j + i];
+      G[6*(3 + i) + j] = rot[3*j + i];
+      G[6*(3 + i) + 3 + j] = -lever;
+    }
+  }
+  mjtNum BG[36];
+  for (int i = 0; i < 6; i++) {
+    for (int j = 0; j < 6; j++) {
+      mjtNum sum = 0;
+      for (int k = 0; k < 6; k++) sum += B[6*i + k] * G[6*k + j];
+      BG[6*i + j] = sum;
+    }
+  }
+  for (int i = 0; i < 6; i++) {
+    for (int j = 0; j < 6; j++) {
+      mjtNum sum = 0;
+      for (int k = 0; k < 6; k++) sum += G[6*k + i] * BG[6*k + j];
+      D[6*i + j] += fraction * sum;
+    }
+  }
+  return 1;
+}
+
 void hydroWorldCompute(const mjModel* m, mjData* d, const HydroWorld* world) {
   int body = -1;      // the body whose sums are being collected; the geoms are ordered by body
   int touched = 0;    // some geom of that body is under water
@@ -858,6 +1539,26 @@ void hydroWorldCompute(const mjModel* m, mjData* d, const HydroWorld* world) {
     }
     if (i < world->ngeom) {
       touched |= hydroGeomForces(m, d, world, world->geom + i, d->xipos + 3 * body, force, torque);
+    }
+  }
+}
+
+void hydroWorldDerivative(const mjModel* m, mjData* d, const HydroWorld* world) {
+  int body = -1;      // the body whose derivative is being collected; the geoms are ordered by body
+  int touched = 0;    // some geom of that body is under water
+  mjtNum D[36];
+  mju_zero(D, 36);
+
+  for (int i = 0; i <= world->ngeom; i++) {
+    const int next = i < world->ngeom ? world->geom[i].body : -1;
+    if (next != body) {
+      if (touched) mjd_addBodyVelDeriv(m, d, body, D);
+      body = next;
+      touched = 0;
+      mju_zero(D, 36);
+    }
+    if (i < world->ngeom) {
+      touched |= hydroGeomDerivative(m, d, world, world->geom + i, d->xipos + 3 * body, D);
     }
   }
 }
