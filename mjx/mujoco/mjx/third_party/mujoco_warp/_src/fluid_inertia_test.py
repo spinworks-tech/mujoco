@@ -98,6 +98,24 @@ class FluidInertiaTest(absltest.TestCase):
     np.testing.assert_allclose(qacc[1], mjd.qacc, rtol=1e-3, atol=1e-3)
     self.assertGreater(np.abs(qacc[0] - qacc[1]).max(), 0.1)
 
+  def test_geom_fluid_per_world(self):
+    """Drag coefficients and added mass can differ per world."""
+    mjm, mjd = _load(wind="0.4 0.2 -0.3")
+    fluid = np.repeat(mjm.geom_fluid[None], 2, 0)
+    fluid[1, :, 1:6] *= 1.7  # drag and lift coefficients
+    fluid[1, :, 6:12] *= 0.6  # added mass and inertia
+    m = mjw.put_model(mjm, batch_sizes={"geom_fluid": 2})
+    m.geom_fluid.assign(fluid)
+    d = mjw.put_data(mjm, mjd, nworld=2)
+    mjw.forward(m, d)
+    qacc, qfrc_fluid = d.qacc.numpy(), d.qfrc_fluid.numpy()
+    for i in range(2):
+      mjm.geom_fluid[:] = fluid[i]  # no mj_setConst, which would recompute the added mass
+      mujoco.mj_forward(mjm, mjd)
+      np.testing.assert_allclose(qfrc_fluid[i], mjd.qfrc_fluid, rtol=1e-3, atol=1e-3)
+      np.testing.assert_allclose(qacc[i], mjd.qacc, rtol=1e-3, atol=1e-3)
+    self.assertGreater(np.abs(qacc[0] - qacc[1]).max(), 0.1)
+
   def test_conserves_energy(self):
     """Without drag, the kinetic energy of the body and the fluid moving with it is conserved."""
     mjm, mjd = _load(coef="0 0 0 0 0")

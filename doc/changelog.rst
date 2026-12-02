@@ -37,6 +37,9 @@ Engine
 - Added the geom attribute :ref:`fluidmass<body-geom-fluidmass>` (``mjsGeom.fluid_mass``), which sets the added mass
   and inertia of an :ref:`ellipsoid fluid model<flEllipsoid>` geom per axis, instead of deriving them from the geom
   size. The values are stored in six new entries of ``mjModel.geom_fluid``; ``mjNFLUID`` increased from 12 to 18.
+- ``geom_fluid`` can now differ per world in :doc:`MJWarp <mjwarp/index>` (``put_model(mjm, batch_sizes={"geom_fluid":
+  nworld})``), so the drag coefficients and added mass of the :ref:`ellipsoid fluid model<flEllipsoid>` can be
+  randomised across worlds.
 - Optimized :ref:`elliptic friction cone<soCones>` Hessians in the :ref:`Newton solver<soAlgorithms>` using closed-form
   rank-``(dim - 1)`` factors (~5–30% faster elliptic Newton solves). Thanks to :github:user:`adenzler-nvidia`
   for proposing the optimization in :doc:`MJWarp <mjwarp/index>` pull request

@@ -472,7 +472,7 @@ def _fluid_force(
   body_inertia: wp.array2d[wp.vec3],
   geom_type: wp.array[int],
   geom_size: wp.array2d[wp.vec3],
-  geom_fluid: wp.array2d[float],
+  geom_fluid: wp.array3d[float],
   body_fluid_ellipsoid: wp.array[bool],
   # Data in:
   xipos_in: wp.array2d[wp.vec3],
@@ -521,7 +521,8 @@ def _fluid_force(
 
     for i in range(count):
       geomid = start + i
-      coef = geom_fluid[geomid, 0]
+      fluid_id = worldid % geom_fluid.shape[0]
+      coef = geom_fluid[fluid_id, geomid, 0]
       if coef <= 0.0:
         continue
 
@@ -544,11 +545,11 @@ def _fluid_force(
 
       if density > 0.0:
         # added-mass forces and torques
-        virtual_mass = wp.vec3(geom_fluid[geomid, 6], geom_fluid[geomid, 7], geom_fluid[geomid, 8])
+        virtual_mass = wp.vec3(geom_fluid[fluid_id, geomid, 6], geom_fluid[fluid_id, geomid, 7], geom_fluid[fluid_id, geomid, 8])
         virtual_inertia = wp.vec3(
-          geom_fluid[geomid, 9],
-          geom_fluid[geomid, 10],
-          geom_fluid[geomid, 11],
+          geom_fluid[fluid_id, geomid, 9],
+          geom_fluid[fluid_id, geomid, 10],
+          geom_fluid[fluid_id, geomid, 11],
         )
 
         virtual_lin_mom = wp.vec3(
@@ -569,11 +570,11 @@ def _fluid_force(
         lfrc_torque += added_mass_torque
 
       # lift force orthogonal to velocity from Kutta-Joukowski theorem
-      magnus_coef = geom_fluid[geomid, 5]
-      kutta_coef = geom_fluid[geomid, 4]
-      blunt_drag_coef = geom_fluid[geomid, 1]
-      slender_drag_coef = geom_fluid[geomid, 2]
-      ang_drag_coef = geom_fluid[geomid, 3]
+      magnus_coef = geom_fluid[fluid_id, geomid, 5]
+      kutta_coef = geom_fluid[fluid_id, geomid, 4]
+      blunt_drag_coef = geom_fluid[fluid_id, geomid, 1]
+      slender_drag_coef = geom_fluid[fluid_id, geomid, 2]
+      ang_drag_coef = geom_fluid[fluid_id, geomid, 3]
 
       volume = wp.static(4.0 / 3.0 * wp.pi) * semiaxes[0] * semiaxes[1] * semiaxes[2]
       d_max = wp.max(wp.max(semiaxes[0], semiaxes[1]), semiaxes[2])
