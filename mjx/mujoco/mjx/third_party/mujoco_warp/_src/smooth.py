@@ -1571,7 +1571,7 @@ def _fluid_inertia_body(
   body_geomnum: wp.array[int],
   body_geomadr: wp.array[int],
   body_mass: wp.array2d[float],
-  geom_fluid: wp.array2d[float],
+  geom_fluid: wp.array3d[float],
   # Data in:
   geom_xpos_in: wp.array2d[wp.vec3],
   geom_xquat_in: wp.array2d[wp.quat],
@@ -1587,7 +1587,8 @@ def _fluid_inertia_body(
   if bodyid > 0 and density > 0.0 and body_mass[worldid % body_mass.shape[0], bodyid] >= MJ_MINVAL:
     com = subtree_com_in[worldid, body_rootid[bodyid]]
     for geomid in range(body_geomadr[bodyid], body_geomadr[bodyid] + body_geomnum[bodyid]):
-      coef = geom_fluid[geomid, 0]
+      fluid_id = worldid % geom_fluid.shape[0]
+      coef = geom_fluid[fluid_id, geomid, 0]
       if coef <= 0.0:
         continue
 
@@ -1598,9 +1599,9 @@ def _fluid_inertia_body(
       for k in range(3):
         e = wp.vec3(rot[0, k], rot[1, k], rot[2, k])
         x = wp.spatial_vector(e, wp.vec3(0.0))
-        inert += wp.outer(x, x) * (density * coef * geom_fluid[geomid, 9 + k])
+        inert += wp.outer(x, x) * (density * coef * geom_fluid[fluid_id, geomid, 9 + k])
         x = wp.spatial_vector(wp.cross(r, e), e)
-        inert += wp.outer(x, x) * (density * coef * geom_fluid[geomid, 6 + k])
+        inert += wp.outer(x, x) * (density * coef * geom_fluid[fluid_id, geomid, 6 + k])
 
   inert_out[worldid, bodyid] = inert
 
@@ -3135,7 +3136,7 @@ def _fluid_bias(
   body_geomnum: wp.array[int],
   body_geomadr: wp.array[int],
   body_mass: wp.array2d[float],
-  geom_fluid: wp.array2d[float],
+  geom_fluid: wp.array3d[float],
   # Data in:
   xipos_in: wp.array2d[wp.vec3],
   geom_xpos_in: wp.array2d[wp.vec3],
@@ -3160,7 +3161,8 @@ def _fluid_bias(
     cacc = cacc_in[worldid, bodyid]
     acc_ang = wp.spatial_top(cacc)
     for geomid in range(body_geomadr[bodyid], body_geomadr[bodyid] + body_geomnum[bodyid]):
-      coef = geom_fluid[geomid, 0]
+      fluid_id = worldid % geom_fluid.shape[0]
+      coef = geom_fluid[fluid_id, geomid, 0]
       if coef <= 0.0:
         continue
 
@@ -3169,8 +3171,8 @@ def _fluid_bias(
       rotT = wp.transpose(rot)
       geom_pos = geom_xpos_in[worldid, geomid]
       acc_lin = wp.spatial_bottom(cacc) - wp.cross(geom_pos - com, acc_ang) + wp.cross(ang_vel, wind)
-      virtual_mass = wp.vec3(geom_fluid[geomid, 6], geom_fluid[geomid, 7], geom_fluid[geomid, 8])
-      virtual_inertia = wp.vec3(geom_fluid[geomid, 9], geom_fluid[geomid, 10], geom_fluid[geomid, 11])
+      virtual_mass = wp.vec3(geom_fluid[fluid_id, geomid, 6], geom_fluid[fluid_id, geomid, 7], geom_fluid[fluid_id, geomid, 8])
+      virtual_inertia = wp.vec3(geom_fluid[fluid_id, geomid, 9], geom_fluid[fluid_id, geomid, 10], geom_fluid[fluid_id, geomid, 11])
       geom_force = rot @ wp.cw_mul(virtual_mass, rotT @ acc_lin) * (density * coef)
       force += geom_force
       torque += rot @ wp.cw_mul(virtual_inertia, rotT @ acc_ang) * (density * coef)

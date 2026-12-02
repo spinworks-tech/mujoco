@@ -1278,7 +1278,7 @@ def _deriv_ellipsoid_fluid(
   opt_integrator: int,
   geom_type: wp.array[int],
   geom_size: wp.array2d[wp.vec3],
-  geom_fluid: wp.array2d[float],
+  geom_fluid: wp.array3d[float],
   # Data in:
   xipos_in: wp.array2d[wp.vec3],
   geom_xpos_in: wp.array2d[wp.vec3],
@@ -1321,7 +1321,8 @@ def _deriv_ellipsoid_fluid(
 
   for g in range(geomnum):
     geomid = geomadr + g
-    coef = geom_fluid[geomid, 0]
+    fluid_id = worldid % geom_fluid.shape[0]
+    coef = geom_fluid[fluid_id, geomid, 0]
     if coef <= 0.0:
       continue
 
@@ -1343,13 +1344,13 @@ def _deriv_ellipsoid_fluid(
     lin_vel = l_lin
 
     # read fluid coefficients
-    blunt_drag_coef = geom_fluid[geomid, 1]
-    slender_drag_coef = geom_fluid[geomid, 2]
-    ang_drag_coef = geom_fluid[geomid, 3]
-    kutta_lift_coef = geom_fluid[geomid, 4]
-    magnus_lift_coef = geom_fluid[geomid, 5]
-    virtual_mass = wp.vec3(geom_fluid[geomid, 6], geom_fluid[geomid, 7], geom_fluid[geomid, 8])
-    virtual_inertia = wp.vec3(geom_fluid[geomid, 9], geom_fluid[geomid, 10], geom_fluid[geomid, 11])
+    blunt_drag_coef = geom_fluid[fluid_id, geomid, 1]
+    slender_drag_coef = geom_fluid[fluid_id, geomid, 2]
+    ang_drag_coef = geom_fluid[fluid_id, geomid, 3]
+    kutta_lift_coef = geom_fluid[fluid_id, geomid, 4]
+    magnus_lift_coef = geom_fluid[fluid_id, geomid, 5]
+    virtual_mass = wp.vec3(geom_fluid[fluid_id, geomid, 6], geom_fluid[fluid_id, geomid, 7], geom_fluid[fluid_id, geomid, 8])
+    virtual_inertia = wp.vec3(geom_fluid[fluid_id, geomid, 9], geom_fluid[fluid_id, geomid, 10], geom_fluid[fluid_id, geomid, 11])
 
     B00, B01, B10, B11 = _geom_ellipsoid_fluid_B(
       semiaxes,
@@ -1417,7 +1418,7 @@ def _qderiv_ellipsoid_fluid(deterministic: bool = False):
     dof_bodyid: wp.array[int],
     geom_type: wp.array[int],
     geom_size: wp.array2d[wp.vec3],
-    geom_fluid: wp.array2d[float],
+    geom_fluid: wp.array3d[float],
     M_colind: wp.array[int],
     body_fluid_ellipsoid_adr: wp.array[int],
     body_isdofancestor: wp.array2d[int],
