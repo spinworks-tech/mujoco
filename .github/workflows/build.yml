@@ -28,6 +28,8 @@ on:
   push:
     branches:
       - main
+    tags:
+      - "v*"
     paths-ignore:
       - "doc/**"
       - "**/README.md"
@@ -299,6 +301,16 @@ jobs:
         TMPDIR: ${{ matrix.tmpdir }}
       run: bash ./.github/workflows/build_steps.sh test_python_bindings
 
+    # Release wheels for Python 3.14: Linux from the oldest Ubuntu (glibc 2.35), Windows from clang-cl.
+    # ponytail: plain linux_x86_64 tag, fine for a GitHub release; use cibuildwheel and manylinux for PyPI.
+    - name: Upload release wheel
+      if: ${{ startsWith(github.ref, 'refs/tags/v') && (matrix.label == 'ubuntu-22.04-gcc-12' || matrix.label == 'windows-2025-clang') }}
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: wheel-${{ matrix.label }}
+        path: python/dist/mujoco_core-*.whl
+        if-no-files-found: error
+
     # MJX (mujoco.mjx) is covered by the dedicated `mjx` job below; it is
     # compiler-independent so it does not need to run in every matrix job.
 
@@ -312,6 +324,32 @@ jobs:
 
 
   # This job quickly determines if WASM bindings are broken.
+  # On a v* tag: a GitHub release with the tested mujoco-core wheels and a mujoco-mjx wheel.
+  release:
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    needs: mujoco
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      with:
+        python-version-file: .github/workflows/python-version
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: wheel-*
+        merge-multiple: true
+        path: dist
+    - name: Build the mujoco-mjx wheel
+      run: pip wheel --no-deps -w dist ./mjx
+    - name: Create the release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh release create "$GITHUB_REF_NAME" dist/*.whl --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+
   wasm:
     name: "ubuntu-24.04-clang-18-wasm"
     runs-on: ubuntu-24.04
