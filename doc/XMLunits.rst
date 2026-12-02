@@ -388,6 +388,8 @@
      - :math:`1`
    * - :ref:`body/geom/fluidcoef<body-geom-fluidcoef>`
      - :math:`1`
+   * - :ref:`body/geom/fluidmass<body-geom-fluidmass>`
+     - :math:`L^{3},\ L^{3},\ L^{3},\ L^{5},\ L^{5},\ L^{5}`
    * - :ref:`body/geom/user<body-geom-user>`
      - *other*
    * - :ref:`body/site/pos<body-site-pos>`

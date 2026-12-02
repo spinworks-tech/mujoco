@@ -280,6 +280,7 @@ void mj_inverseSkip(const mjModel* m, mjData* d,
   // sum of bias forces in qfrc_inverse = centripetal + Coriolis + tendon bias
   mj_rne(m, d, 0, d->qfrc_inverse);
   mj_tendonBias(m, d, d->qfrc_inverse);
+  mj_fluidBias(m, d, d->qfrc_inverse);
 
   if (!skipsensor) {
     d->flg_rnepost = 0;  // clear flag for lazy evaluation

@@ -1564,6 +1564,124 @@ def tendon_armature(m: Model, d: Data):
 
 
 @wp.kernel
+def _fluid_inertia_body(
+  # Model:
+  opt_density: wp.array[float],
+  body_rootid: wp.array[int],
+  body_geomnum: wp.array[int],
+  body_geomadr: wp.array[int],
+  body_mass: wp.array2d[float],
+  geom_fluid: wp.array2d[float],
+  # Data in:
+  geom_xpos_in: wp.array2d[wp.vec3],
+  geom_xquat_in: wp.array2d[wp.quat],
+  subtree_com_in: wp.array2d[wp.vec3],
+  # Out:
+  inert_out: wp.array2d[wp.spatial_matrix],
+):
+  """Added inertia of a body's ellipsoid-fluid geoms in the com-based frame, [rotation; translation]."""
+  worldid, bodyid = wp.tid()
+  inert = wp.spatial_matrix(0.0)
+  density = opt_density[worldid % opt_density.shape[0]]
+
+  if bodyid > 0 and density > 0.0 and body_mass[worldid % body_mass.shape[0], bodyid] >= MJ_MINVAL:
+    com = subtree_com_in[worldid, body_rootid[bodyid]]
+    for geomid in range(body_geomadr[bodyid], body_geomadr[bodyid] + body_geomnum[bodyid]):
+      coef = geom_fluid[geomid, 0]
+      if coef <= 0.0:
+        continue
+
+      # geom velocity in its own frame is dot(x, cvel), one x per axis k:
+      #   rotation: [e_k, 0], translation: [r x e_k, e_k]; inert += weight * x * x'
+      rot = math.quat_to_mat(geom_xquat_in[worldid, geomid])
+      r = geom_xpos_in[worldid, geomid] - com
+      for k in range(3):
+        e = wp.vec3(rot[0, k], rot[1, k], rot[2, k])
+        x = wp.spatial_vector(e, wp.vec3(0.0))
+        inert += wp.outer(x, x) * (density * coef * geom_fluid[geomid, 9 + k])
+        x = wp.spatial_vector(wp.cross(r, e), e)
+        inert += wp.outer(x, x) * (density * coef * geom_fluid[geomid, 6 + k])
+
+  inert_out[worldid, bodyid] = inert
+
+
+@cache_kernel
+def _fluid_inertia_M(enable_sleep: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    body_subtreenum: wp.array[int],
+    dof_bodyid: wp.array[int],
+    dof_parentid: wp.array[int],
+    dof_treeid: wp.array[int],
+    M_rownnz: wp.array[int],
+    M_rowadr: wp.array[int],
+    # Data in:
+    cdof_in: wp.array2d[wp.spatial_vector],
+    tree_awake_in: wp.array2d[int],
+    # In:
+    inert_in: wp.array2d[wp.spatial_matrix],
+    # Data out:
+    M_out: wp.array2d[float],
+  ):
+    worldid, dofid = wp.tid()
+    if wp.static(enable_sleep):
+      if _tree_asleep(tree_awake_in, worldid, dof_treeid[dofid]):
+        return
+
+    # composite added inertia: sum over the subtree, a contiguous body range
+    bodyid = dof_bodyid[dofid]
+    inert = inert_in[worldid, bodyid]
+    for j in range(bodyid + 1, bodyid + body_subtreenum[bodyid]):
+      inert += inert_in[worldid, j]
+
+    # M(i,j) += cdof_j * (inert * cdof_i), over the ancestors stored in this row
+    buf = inert @ cdof_in[worldid, dofid]
+    rowadr = M_rowadr[dofid]
+    madr_ij = rowadr + M_rownnz[dofid] - 1
+    while dofid >= 0 and madr_ij >= rowadr:
+      M_out[worldid, madr_ij] += wp.dot(cdof_in[worldid, dofid], buf)
+      madr_ij -= 1
+      dofid = dof_parentid[dofid]
+
+  return kernel
+
+
+@event_scope
+def fluid_inertia(m: Model, d: Data):
+  """Add the added mass of the ellipsoid fluid model to M.
+
+  M multiplies qacc only: the rest of the body acceleration is in fluid_bias.
+  """
+  if not m.has_fluid or m.body_fluid_ellipsoid_adr.size == 0:
+    return
+
+  inert = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_matrix)
+  wp.launch(
+    _fluid_inertia_body,
+    dim=(d.nworld, m.nbody),
+    inputs=[
+      m.opt.density,
+      m.body_rootid,
+      m.body_geomnum,
+      m.body_geomadr,
+      m.body_mass,
+      m.geom_fluid,
+      d.geom_xpos,
+      d.geom_xquat,
+      d.subtree_com,
+    ],
+    outputs=[inert],
+  )
+  wp.launch(
+    _fluid_inertia_M(bool(m.opt.enableflags & EnableBit.SLEEP)),
+    dim=(d.nworld, m.nv),
+    inputs=[m.body_subtreenum, m.dof_bodyid, m.dof_parentid, m.dof_treeid, m.M_rownnz, m.M_rowadr, d.cdof, d.tree_awake, inert],
+    outputs=[d.M],
+  )
+
+
+@wp.kernel
 def _copy_M_sparse_awake(
   # Model:
   dof_treeid: wp.array[int],
@@ -3006,6 +3124,112 @@ def _tendon_dot(
     j += 1
 
   return dot_total
+
+
+@wp.kernel
+def _fluid_bias(
+  # Model:
+  opt_wind: wp.array[wp.vec3],
+  opt_density: wp.array[float],
+  body_rootid: wp.array[int],
+  body_geomnum: wp.array[int],
+  body_geomadr: wp.array[int],
+  body_mass: wp.array2d[float],
+  geom_fluid: wp.array2d[float],
+  # Data in:
+  xipos_in: wp.array2d[wp.vec3],
+  geom_xpos_in: wp.array2d[wp.vec3],
+  geom_xquat_in: wp.array2d[wp.quat],
+  subtree_com_in: wp.array2d[wp.vec3],
+  cvel_in: wp.array2d[wp.spatial_vector],
+  # In:
+  cacc_in: wp.array2d[wp.spatial_vector],
+  # Out:
+  ft_out: wp.array2d[wp.spatial_vector],
+):
+  """Added inertia times the rate of each geom's local relative velocity at qacc = 0, per body."""
+  worldid, bodyid = wp.tid()
+  force = wp.vec3(0.0)
+  torque = wp.vec3(0.0)
+  density = opt_density[worldid % opt_density.shape[0]]
+
+  if bodyid > 0 and density > 0.0 and body_mass[worldid % body_mass.shape[0], bodyid] >= MJ_MINVAL:
+    wind = opt_wind[worldid % opt_wind.shape[0]]
+    com = subtree_com_in[worldid, body_rootid[bodyid]]
+    ang_vel = wp.spatial_top(cvel_in[worldid, bodyid])
+    cacc = cacc_in[worldid, bodyid]
+    acc_ang = wp.spatial_top(cacc)
+    for geomid in range(body_geomadr[bodyid], body_geomadr[bodyid] + body_geomnum[bodyid]):
+      coef = geom_fluid[geomid, 0]
+      if coef <= 0.0:
+        continue
+
+      # local rate: spatial acceleration + ang_vel x wind
+      rot = math.quat_to_mat(geom_xquat_in[worldid, geomid])
+      rotT = wp.transpose(rot)
+      geom_pos = geom_xpos_in[worldid, geomid]
+      acc_lin = wp.spatial_bottom(cacc) - wp.cross(geom_pos - com, acc_ang) + wp.cross(ang_vel, wind)
+      virtual_mass = wp.vec3(geom_fluid[geomid, 6], geom_fluid[geomid, 7], geom_fluid[geomid, 8])
+      virtual_inertia = wp.vec3(geom_fluid[geomid, 9], geom_fluid[geomid, 10], geom_fluid[geomid, 11])
+      geom_force = rot @ wp.cw_mul(virtual_mass, rotT @ acc_lin) * (density * coef)
+      force += geom_force
+      torque += rot @ wp.cw_mul(virtual_inertia, rotT @ acc_ang) * (density * coef)
+      torque += wp.cross(geom_pos - xipos_in[worldid, bodyid], geom_force)
+
+  ft_out[worldid, bodyid] = wp.spatial_vector(force, torque)
+
+
+@event_scope
+def fluid_bias(m: Model, d: Data, qfrc: wp.array2d[float]):
+  """Add bias force due to the added mass of the ellipsoid fluid model.
+
+  ponytail: explicit, not in the implicit integrators' derivatives.
+  """
+  if not m.has_fluid or m.body_fluid_ellipsoid_adr.size == 0:
+    return
+
+  # velocity-dependent body accelerations: cacc = cacc_parent + cdof_dot * qvel, no gravity
+  cacc = wp.zeros((d.nworld, m.nbody), dtype=wp.spatial_vector)
+  wp.launch(
+    _cacc_branch,
+    dim=(d.nworld, m.nbranch),
+    inputs=[
+      m.body_parentid,
+      m.body_dofnum,
+      m.body_dofadr,
+      m.body_branches,
+      m.body_branch_start,
+      d.qvel,
+      d.qacc,
+      d.cdof,
+      d.cdof_dot,
+      False,
+    ],
+    outputs=[cacc],
+  )
+
+  ft = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
+  wp.launch(
+    _fluid_bias,
+    dim=(d.nworld, m.nbody),
+    inputs=[
+      m.opt.wind,
+      m.opt.density,
+      m.body_rootid,
+      m.body_geomnum,
+      m.body_geomadr,
+      m.body_mass,
+      m.geom_fluid,
+      d.xipos,
+      d.geom_xpos,
+      d.geom_xquat,
+      d.subtree_com,
+      d.cvel,
+      cacc,
+    ],
+    outputs=[ft],
+  )
+  support.apply_ft(m, d, ft, qfrc, True)
 
 
 @cache_kernel

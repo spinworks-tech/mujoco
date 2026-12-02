@@ -197,6 +197,7 @@
     X   ( mjtGeomInertia, typeinertia,     1      ) \
     X   ( mjtNum,         fluid_ellipsoid, 1      ) \
     XVEC( mjtNum,         fluid_coefs,     5      ) \
+    XVEC( mjtNum,         fluid_mass,      6      ) \
     X   ( mjString*,      material,        1      ) \
     XVEC( float,          rgba,            4      ) \
     X   ( int,            group,           1      ) \

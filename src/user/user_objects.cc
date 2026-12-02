@@ -4849,6 +4849,7 @@ void mjCGeom::Compile(void) {
   if (fluid_ellipsoid > 0) {
     fluid[0] = fluid_ellipsoid;
     for (int i = 0; i < 5; i++) { fluid[i + 1] = fluid_coefs[i]; }
+    for (int i = 0; i < 6; i++) { fluid[i + 12] = fluid_mass[i]; }
   }
 
   // plugin

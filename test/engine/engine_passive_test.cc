@@ -362,6 +362,182 @@ TEST_F(EllipsoidFluidTest, KuttaLiftLowSpeedScaling) {
   }
 }
 
+// a neutrally buoyant sphere accelerates at F / (m + rho*V/2)
+TEST_F(EllipsoidFluidTest, AddedMassSphere) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option density="1000" gravity="0 0 0"/>
+    <worldbody>
+      <body>
+        <freejoint/>
+        <geom type="sphere" size=".1" density="1000" fluidshape="ellipsoid"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+
+  char error[1024];
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  MjDataPtr d = MakeData(m);
+
+  d->xfrc_applied[6] = 1;
+  mj_forward(m.get(), d.get());
+  EXPECT_NEAR(d->qacc[0], 1 / (1.5 * m->body_mass[1]), 1e-4 / m->body_mass[1]);
+}
+
+// fluidmass sets the added mass per axis; negative entries come from the shape
+TEST_F(EllipsoidFluidTest, FluidMassAttribute) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option density="1000" gravity="0 0 0"/>
+    <worldbody>
+      <body>
+        <freejoint/>
+        <geom type="sphere" size=".1" mass="10" fluidshape="ellipsoid"
+              fluidmass="0.0055 0.0127 -1 0.0001 0.0002 0.0003"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+
+  char error[1024];
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  MjDataPtr d = MakeData(m);
+
+  // heave is computed from the shape: half the displaced volume of a sphere
+  mjtNum shape = 0.5 * 4.0 / 3.0 * mjPI * 1e-3;
+  std::vector<mjtNum> expected = {0.0055, 0.0127, shape, 0.0001, 0.0002, 0.0003};
+  EXPECT_THAT(AsVector(m->geom_fluid + 6, 6), ::testing::Pointwise(::testing::DoubleNear(1e-8), expected));
+
+  // mj_setConst keeps the given values when the geom is resized
+  m->geom_size[0] = 0.2;
+  mj_setConst(m.get(), d.get());
+  EXPECT_NEAR(m->geom_fluid[6], 0.0055, 1e-12);
+  EXPECT_NEAR(m->geom_fluid[8], 8 * shape, 1e-7);
+
+  // surge and sway accelerate at F / (m + rho * fluidmass)
+  d->xfrc_applied[6] = d->xfrc_applied[7] = 1;
+  mj_forward(m.get(), d.get());
+  EXPECT_NEAR(d->qacc[0], 1 / (10 + 5.5), 1e-9);
+  EXPECT_NEAR(d->qacc[1], 1 / (10 + 12.7), 1e-9);
+
+  // the attribute is saved
+  MjModelPtr saved = LoadModelFromString(SaveAndReadXml(m.get()).c_str(), error, sizeof(error));
+  ASSERT_THAT(saved.get(), NotNull()) << error;
+  EXPECT_THAT(AsVector(saved->geom_fluid + 12, 6),
+              ElementsAre(0.0055, 0.0127, -1, 0.0001, 0.0002, 0.0003));
+}
+
+// added mass differs per body axis and turns with the body
+TEST_F(EllipsoidFluidTest, AddedMassYawInvariant) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option density="1000" gravity="0 0 0"/>
+    <worldbody>
+      <body>
+        <freejoint/>
+        <geom type="box" size=".3 .1 .05" density="1000" fluidshape="ellipsoid"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+
+  char error[1024];
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  MjDataPtr d = MakeData(m);
+
+  const mjtNum force[3] = {1, 2, 3};  // in the body frame
+  for (mjtNum yaw : {0.0, 0.7}) {
+    mj_resetData(m.get(), d.get());
+    d->qpos[3] = std::cos(yaw / 2);
+    d->qpos[6] = std::sin(yaw / 2);
+    mj_kinematics(m.get(), d.get());
+    mju_mulMatVec3(d->xfrc_applied + 6, d->xmat + 9, force);
+    mj_forward(m.get(), d.get());
+    mjtNum acc[3];
+    mju_mulMatTVec3(acc, d->xmat + 9, d->qacc);
+    for (int k = 0; k < 3; k++) {
+      mjtNum mass = m->body_mass[1] + m->opt.density * m->geom_fluid[6 + k];
+      EXPECT_NEAR(acc[k], force[k] / mass, MjTol(1e-10, 1e-5)) << "yaw " << yaw;
+    }
+  }
+  EXPECT_GT(m->geom_fluid[8], 2 * m->geom_fluid[6]);  // the test is anisotropic
+}
+
+static constexpr char kAddedMassChain[] = R"(
+<mujoco>
+  <option density="1000" gravity="0 0 0" timestep="1e-3" integrator="RK4">
+    <flag energy="enable"/>
+  </option>
+  <default>
+    <geom density="1000" fluidshape="ellipsoid" fluidcoef="0 0 0 0 0"/>
+  </default>
+  <worldbody>
+    <body>
+      <freejoint/>
+      <geom type="box" size=".3 .1 .05" pos=".1 0 .05" euler="10 20 30"/>
+      <body pos=".4 0 0">
+        <joint axis="0 1 0"/>
+        <geom type="ellipsoid" size=".05 .1 .2" pos=".1 0 .2" euler="30 0 20"/>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>
+)";
+
+// without drag, the body and the fluid moving with it conserve kinetic energy: this holds only
+// if the added mass in M and the velocity-dependent added-mass forces are consistent
+TEST_F(EllipsoidFluidTest, AddedMassConservesEnergy) {
+  char error[1024];
+  MjModelPtr m = LoadModelFromString(kAddedMassChain, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  MjDataPtr d = MakeData(m);
+
+  const mjtNum qvel[7] = {0.5, -0.3, 0.2, 1.0, -2.0, 1.5, 3.0};
+  mju_copy(d->qvel, qvel, 7);
+  mj_forward(m.get(), d.get());
+  mjtNum energy = d->energy[1];
+  ASSERT_GT(energy, 1);
+  for (int i = 0; i < 2000; i++) {
+    mj_step(m.get(), d.get());
+  }
+  EXPECT_NEAR(d->energy[1] / energy, 1, MjTol(1e-8, 1e-3));
+}
+
+// a uniform steady current only shifts the velocities
+TEST_F(EllipsoidFluidTest, AddedMassCurrentInvariant) {
+  char error[1024];
+  MjModelPtr m = LoadModelFromString(kAddedMassChain, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  MjDataPtr d = MakeData(m);
+
+  const mjtNum qvel[7] = {0.5, -0.3, 0.2, 1.0, -2.0, 1.5, 3.0};
+  const mjtNum wind[3] = {0.4, 0.2, -0.3};
+  mjtNum still[7];
+  for (int pass = 0; pass < 2; pass++) {
+    mj_resetData(m.get(), d.get());
+    mju_copy(d->qvel, qvel, 7);
+    if (pass) {
+      mju_copy3(m->opt.wind, wind);
+      mju_addTo3(d->qvel, wind);
+    }
+    for (int i = 0; i < 500; i++) {
+      mj_step(m.get(), d.get());
+    }
+    if (pass) {
+      mju_subFrom3(d->qvel, wind);
+      for (int k = 0; k < 7; k++) {
+        EXPECT_NEAR(d->qvel[k], still[k], MjTol(1e-8, 1e-3)) << "dof " << k;
+      }
+    } else {
+      mju_copy(still, d->qvel, 7);
+    }
+  }
+}
+
 // ------------------------------ tendons --------------------------------------
 
 using TendonTest = MujocoTest;

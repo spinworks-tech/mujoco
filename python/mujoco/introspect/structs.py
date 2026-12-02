@@ -8314,6 +8314,14 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  doc='ellipsoid-fluid interaction coefs',
              ),
              StructFieldDecl(
+                 name='fluid_mass',
+                 type=ArrayType(
+                     inner_type=ValueType(name='mjtNum'),
+                     extents=(6,),
+                 ),
+                 doc='added mass and inertia per unit fluid density (<0: shape)',
+             ),
+             StructFieldDecl(
                  name='material',
                  type=PointerType(
                      inner_type=ValueType(name='mjString'),

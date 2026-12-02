@@ -62,6 +62,7 @@ using MjDoubleVec = Eigen::Map<Eigen::VectorXd>;
 using MjNum2 = Eigen::Map<Eigen::Matrix<mjtNum, 2, 1>>;
 using MjNum3 = Eigen::Map<Eigen::Matrix<mjtNum, 3, 1>>;
 using MjNum5 = Eigen::Map<Eigen::Matrix<mjtNum, 5, 1>>;
+using MjNum6 = Eigen::Map<Eigen::Matrix<mjtNum, 6, 1>>;
 
 using MjIntRef2 = Eigen::Ref<const Eigen::Vector2i>;
 using MjIntRef3 = Eigen::Ref<const Eigen::Vector3i>;
@@ -80,6 +81,7 @@ using MjDoubleRefVec = Eigen::Ref<const Eigen::VectorXd>;
 using MjNumRef2 = Eigen::Ref<const Eigen::Matrix<mjtNum, 2, 1>>;
 using MjNumRef3 = Eigen::Ref<const Eigen::Matrix<mjtNum, 3, 1>>;
 using MjNumRef5 = Eigen::Ref<const Eigen::Matrix<mjtNum, 5, 1>>;
+using MjNumRef6 = Eigen::Ref<const Eigen::Matrix<mjtNum, 6, 1>>;
 
 namespace {
 mjVFS* GetOpenVfs(MjVfs* vfs) {

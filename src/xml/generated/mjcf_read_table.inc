@@ -382,6 +382,7 @@ inline constexpr mjXAttr kGeomAttrs[] = {
   {"rgba", mjXAttr::kFloat, 4, true, false, false, false, (int)offsetof(mjsGeom, rgba)},
   {"castshadow", mjXAttr::kBool, 1, true, false, false, false, (int)offsetof(mjsGeom, castshadow)},
   {"fluidcoef", mjXAttr::kNum, 5, false, false, false, false, (int)offsetof(mjsGeom, fluid_coefs)},
+  {"fluidmass", mjXAttr::kNum, 6, true, false, false, false, (int)offsetof(mjsGeom, fluid_mass)},
   {"user", mjXAttr::kDoubleVec, 1, true, false, false, false, (int)offsetof(mjsGeom, userdata)},
 };
 inline constexpr int kGeomAttrsN = sizeof(kGeomAttrs) / sizeof(kGeomAttrs[0]);

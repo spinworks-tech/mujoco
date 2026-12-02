@@ -153,6 +153,7 @@ void mjs_defaultGeom(mjsGeom* geom) {
   geom->fluid_coefs[2] = 1.5;   // angular drag
   geom->fluid_coefs[3] = 1.0;   // kutta lift
   geom->fluid_coefs[4] = 1.0;   // magnus lift
+  for (int i = 0; i < 6; i++) { geom->fluid_mass[i] = -1; }  // from the shape
 
   // other
   geom->fitscale = 1;

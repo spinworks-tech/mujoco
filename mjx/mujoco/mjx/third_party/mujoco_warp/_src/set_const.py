@@ -562,6 +562,7 @@ def _set_inertia0(m: types.Model, d: types.Data):
   """Compute inertial quantities in qpos0 (requires _kinematics0)."""
   smooth.crb(m, d)
   smooth.tendon_armature(m, d)
+  smooth.fluid_inertia(m, d)
   smooth.factor_m(m, d)
   smooth.transmission(m, d)
 
@@ -648,6 +649,7 @@ def _restore(m: types.Model, d: types.Data, groups: int):
   if groups & types.SetConstGroup.INERT0:
     smooth.crb(m, d)
     smooth.tendon_armature(m, d)
+    smooth.fluid_inertia(m, d)
     smooth.factor_m(m, d)
     smooth.transmission(m, d)
 

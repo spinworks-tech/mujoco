@@ -465,13 +465,15 @@ static void setFluid(mjModel* m) {
     double Izfac = xy*xy * fabs(ky - kx) /
                    mju_max(kBoundEps, fabs(2*xy + (dx*dx + dy*dy)*(kx - ky)));
 
-    // virtual mass and inertia, entries 6-11 of the fluid coefficients
-    fluid[6] = volume * kx / mju_max(kBoundEps, 2 - kx);
-    fluid[7] = volume * ky / mju_max(kBoundEps, 2 - ky);
-    fluid[8] = volume * kz / mju_max(kBoundEps, 2 - kz);
-    fluid[9] = volume * Ixfac / 5;
-    fluid[10] = volume * Iyfac / 5;
-    fluid[11] = volume * Izfac / 5;
+    // virtual mass and inertia, entries 6-11 of the fluid coefficients;
+    // entries 12-17 (fluidmass) override them if nonnegative
+    double shape[6] = {volume * kx / mju_max(kBoundEps, 2 - kx),
+                       volume * ky / mju_max(kBoundEps, 2 - ky),
+                       volume * kz / mju_max(kBoundEps, 2 - kz),
+                       volume * Ixfac / 5, volume * Iyfac / 5, volume * Izfac / 5};
+    for (int k=0; k < 6; k++) {
+      fluid[6+k] = fluid[12+k] >= 0 ? fluid[12+k] : shape[k];
+    }
   }
 }
 

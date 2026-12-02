@@ -6579,6 +6579,9 @@ struct MjsGeom {
   emscripten::val fluid_coefs() const {
     return emscripten::val(emscripten::typed_memory_view(5, ptr_->fluid_coefs));
   }
+  emscripten::val fluid_mass() const {
+    return emscripten::val(emscripten::typed_memory_view(6, ptr_->fluid_mass));
+  }
   mjString material() const {
     return (ptr_ && ptr_->material) ? *(ptr_->material) : "";
   }

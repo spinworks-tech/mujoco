@@ -228,6 +228,7 @@ void mj_fwdVelocity(const mjModel* m, mjData* d) {
 
   // add bias force due to tendon armature
   mj_tendonBias(m, d, d->qfrc_bias);
+  mj_fluidBias(m, d, d->qfrc_bias);
 
   // refresh the metric's velocity-stage values
   mj_effShift(m, d);

@@ -266,6 +266,7 @@ def inverse(m: Model, d: Data):
   inv_constraint(m, d)
   smooth.rne(m, d)
   smooth.tendon_bias(m, d, d.qfrc_bias)
+  smooth.fluid_bias(m, d, d.qfrc_bias)
   sensor.sensor_acc(m, d)
 
   if is_discrete:

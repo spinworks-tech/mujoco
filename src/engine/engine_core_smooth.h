@@ -58,6 +58,12 @@ MJAPI void mj_transmission(const mjModel* m, mjData* d);
 
 //-------------------------- inertia ---------------------------------------------------------------
 
+// add the added mass of the ellipsoid fluid model to M
+MJAPI void mj_fluidInertia(const mjModel* m, mjData* d);
+
+// add bias force due to the added mass of the ellipsoid fluid model
+MJAPI void mj_fluidBias(const mjModel* m, mjData* d, mjtNum* qfrc);
+
 // composite rigid body inertia algorithm
 MJAPI void mj_crb(const mjModel* m, mjData* d);
 

@@ -1113,6 +1113,7 @@ element geom : mjsGeom {
   castshadow         : bool = true
   fluidshape         : enum<fluidshape> (field=fluid_ellipsoid, reading=custom)
   fluidcoef          : double[1..5] = {0.5, 0.25, 1.5, 1, 1} (field=fluid_coefs, dim=1)
+  fluidmass          : double[6] = {-1, -1, -1, -1, -1, -1} (field=fluid_mass, dim="L^3, L^3, L^3, L^5, L^5, L^5")
   user               : double[] (field=userdata, dim=opaque)
   child plugin *
 }
