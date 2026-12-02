@@ -2944,6 +2944,7 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
 
   smooth.crb(m, d)
   smooth.tendon_armature(m, d)
+  smooth.fluid_inertia(m, d)
   if factorize:
     smooth.factor_m(m, d)
 
@@ -3032,6 +3033,7 @@ def fwd_velocity(m: Model, d: Data, cfrc_int_in: Optional[wp.array] = None, skip
   passive.passive(m, d)
   smooth.rne(m, d, cfrc_int_in=cfrc_int_in)
   smooth.tendon_bias(m, d, d.qfrc_bias)
+  smooth.fluid_bias(m, d, d.qfrc_bias)
   if m.opt.integrator == IntegratorType.DISCRETE:
     derivative.eff_shift(m, d)
 

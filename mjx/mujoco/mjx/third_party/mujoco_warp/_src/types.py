@@ -1992,7 +1992,7 @@ class Model:
   geom_gap: array("*", "ngeom", float)
   geom_surfacevel: array("*", "ngeom", vec6)
   geom_adhesion: array("*", "ngeom", float)
-  geom_fluid: array("ngeom", 12, float)
+  geom_fluid: array("ngeom", 18, float)
   geom_rgba: array("*", "ngeom", wp.vec4)
   site_type: array("nsite", int)
   site_bodyid: array("nsite", int)

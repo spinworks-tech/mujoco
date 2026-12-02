@@ -5929,6 +5929,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("element", &MjsGeom::element, reference())
     .property("fitscale", &MjsGeom::fitscale, &MjsGeom::set_fitscale)
     .property("fluid_coefs", &MjsGeom::fluid_coefs)
+    .property("fluid_mass", &MjsGeom::fluid_mass)
     .property("fluid_ellipsoid", &MjsGeom::fluid_ellipsoid, &MjsGeom::set_fluid_ellipsoid)
     .property("friction", &MjsGeom::friction)
     .property("fromto", &MjsGeom::fromto)

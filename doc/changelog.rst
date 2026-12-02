@@ -28,6 +28,15 @@ Engine
      **Migration:** Remove uses of ``mjContact.H`` and drop the trailing ``flg_coneHessian`` argument when calling
      :ref:`mj_constraintUpdate`.
 
+- The :ref:`ellipsoid fluid model<flEllipsoid>` now includes the inertia of the added mass, in MuJoCo and in
+  :doc:`MJWarp <mjwarp/index>`. Previously only the velocity-dependent added-mass forces were applied, so a body in
+  water accelerated as if in vacuum. The added mass enters the joint-space inertia matrix (new function
+  ``mj_fluidInertia``, called by :ref:`mj_makeM`) with the matching velocity-dependent force in
+  ``mjData.qfrc_bias``. This changes the dynamics of models with ``fluidshape="ellipsoid"`` geoms in a fluid of
+  nonzero density: models that emulated added mass with extra body mass or joint armature should remove it.
+- Added the geom attribute :ref:`fluidmass<body-geom-fluidmass>` (``mjsGeom.fluid_mass``), which sets the added mass
+  and inertia of an :ref:`ellipsoid fluid model<flEllipsoid>` geom per axis, instead of deriving them from the geom
+  size. The values are stored in six new entries of ``mjModel.geom_fluid``; ``mjNFLUID`` increased from 12 to 18.
 - Optimized :ref:`elliptic friction cone<soCones>` Hessians in the :ref:`Newton solver<soAlgorithms>` using closed-form
   rank-``(dim - 1)`` factors (~5–30% faster elliptic Newton solves). Thanks to :github:user:`adenzler-nvidia`
   for proposing the optimization in :doc:`MJWarp <mjwarp/index>` pull request

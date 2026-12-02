@@ -358,6 +358,7 @@ static const mjXDefaultEntry kDefaults_mjsGeom[] = {
   {"castshadow", (int)offsetof(mjsGeom, castshadow), 3, 1, 1, 0, {1}},
   {"fluidshape", (int)offsetof(mjsGeom, fluid_ellipsoid), 4, 1, 0, 0, {0}},
   {"fluidcoef", (int)offsetof(mjsGeom, fluid_coefs), 4, 5, 5, 0, {0.5, 0.25, 1.5, 1.0, 1.0}},
+  {"fluidmass", (int)offsetof(mjsGeom, fluid_mass), 4, 6, 6, 0, {-1.0, -1.0, -1.0, -1.0, -1.0, -1.0}},
 };
 
 static const mjXDefaultEntry kDefaults_mjsHField[] = {

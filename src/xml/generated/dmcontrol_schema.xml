@@ -369,6 +369,7 @@
                 <attribute name="castshadow" type="keyword" valid_values="false true" default="true"/>
                 <attribute name="fluidshape" type="keyword" valid_values="none ellipsoid"/>
                 <attribute name="fluidcoef" type="array" array_type="float" array_size="5" default="0.5 0.25 1.5 1 1"/>
+                <attribute name="fluidmass" type="array" array_type="float" array_size="6" default="-1 -1 -1 -1 -1 -1"/>
                 <attribute name="user" type="array" array_type="float"/>
               </attributes>
             </element>
@@ -793,6 +794,7 @@
             <attribute name="castshadow" type="keyword" valid_values="false true" default="true"/>
             <attribute name="fluidshape" type="keyword" valid_values="none ellipsoid"/>
             <attribute name="fluidcoef" type="array" array_type="float" array_size="5" default="0.5 0.25 1.5 1 1"/>
+            <attribute name="fluidmass" type="array" array_type="float" array_size="6" default="-1 -1 -1 -1 -1 -1"/>
             <attribute name="user" type="array" array_type="float"/>
           </attributes>
         </element>
@@ -1366,6 +1368,7 @@
                 <attribute name="castshadow" type="keyword" valid_values="false true" default="true"/>
                 <attribute name="fluidshape" type="keyword" valid_values="none ellipsoid"/>
                 <attribute name="fluidcoef" type="array" array_type="float" array_size="5" default="0.5 0.25 1.5 1 1"/>
+                <attribute name="fluidmass" type="array" array_type="float" array_size="6" default="-1 -1 -1 -1 -1 -1"/>
                 <attribute name="user" type="array" array_type="float"/>
               </attributes>
               <children>
@@ -1603,6 +1606,7 @@
             <attribute name="castshadow" type="keyword" valid_values="false true" default="true"/>
             <attribute name="fluidshape" type="keyword" valid_values="none ellipsoid"/>
             <attribute name="fluidcoef" type="array" array_type="float" array_size="5" default="0.5 0.25 1.5 1 1"/>
+            <attribute name="fluidmass" type="array" array_type="float" array_size="6" default="-1 -1 -1 -1 -1 -1"/>
             <attribute name="user" type="array" array_type="float"/>
           </attributes>
           <children>

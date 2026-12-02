@@ -36,7 +36,7 @@
 #define mjNDYN          10        // number of actuator dynamics parameters
 #define mjNGAIN         10        // number of actuator gain parameters
 #define mjNBIAS         10        // number of actuator bias parameters
-#define mjNFLUID        12        // number of fluid interaction parameters
+#define mjNFLUID        18        // number of fluid interaction parameters
 #define mjNREF          2         // number of solver reference parameters
 #define mjNIMP          5         // number of solver impedance parameters
 #define mjNPOLY         2         // number of high-order polynomial coefficients

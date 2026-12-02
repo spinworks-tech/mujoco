@@ -377,6 +377,18 @@ Here :math:`\circ` denotes an element-wise product, :math:`\dot{\mathbf{v}}` is 
 :math:`\dot{\boldsymbol{\omega}}` is the angular acceleration. :math:`\mathbf{m}_A \circ \mathbf{v}` and
 :math:`\mathbf{I}_A \circ \boldsymbol{\omega}` are the virtual linear and angular momentum respectively.
 
+The acceleration terms are inertial: they are not applied as forces but enter the joint-space inertia matrix
+(``mj_fluidInertia``, called by :ref:`mj_makeM`). A neutrally buoyant sphere pushed by a force :math:`f` therefore
+accelerates at :math:`f / (m + \rho V / 2)`, and a body with different added mass along its axes keeps them as it turns.
+When the added mass of a body is known, from experiment or from a potential-flow code, the geom attribute
+:ref:`fluidmass<body-geom-fluidmass>` sets :math:`\mathbf{m}_A / \rho` and :math:`\mathbf{I}_A / \rho` directly,
+replacing the values of the equivalent ellipsoid; drag and lift still use the ellipsoid.
+The inertia matrix multiplies joint accelerations only, so the remaining, velocity-dependent part of the body
+acceleration is added to the bias force ``mjData.qfrc_bias``, while the momentum terms above are passive forces. The
+bias part is integrated explicitly:
+it is not included in the derivatives used by the implicit integrators. Bodies with ellipsoid-fluid geoms are compiled
+as not :ref:`simple<body-simple>`.
+
 For an ellipsoid of semi-axis :math:`\mathbf{r} = \{r_x, r_y, r_z\}` and volume :math:`V = 4 \pi r_x r_y r_z / 3`, the
 virtual inertia coefficients were derived by :cite:t:`tuckerman1925`. Let:
 

@@ -1587,7 +1587,7 @@ void readFluidGeomInteraction(const mjtNum* geom_fluid_coefs,
   virtual_inertia[0]   = geom_fluid_coefs[i++];
   virtual_inertia[1]   = geom_fluid_coefs[i++];
   virtual_inertia[2]   = geom_fluid_coefs[i++];
-  if (i != mjNFLUID) {
+  if (i != 12) {
     mjERROR("wrong number of entries.");
   }
 }

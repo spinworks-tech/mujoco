@@ -3179,6 +3179,16 @@ helps clarify the role of bodies and geoms in MuJoCo.
      - :math:`C_M`
      - 1.0
 
+.. _body-geom-fluidmass:
+
+:at:`fluidmass`: :at-val:`real(6), "-1 -1 -1 -1 -1 -1"`
+   Added mass along, and added inertia about, the three axes of the geom frame, each divided by the density of the
+   fluid: the added mass is this value times :ref:`density<option-density>`. For a vehicle with a measured added mass
+   of 5.5 kg in surge in water, the first value is 0.0055. A negative value means that the quantity is computed from
+   the shape of the equivalent ellipsoid, which is the default. Use this attribute when the added mass of a body is
+   known from experiment or from a potential-flow code, and differs from that of the ellipsoid which gives the right
+   drag. Only used with :at:`fluidshape` "ellipsoid". See section on :ref:`ellipsoid-based<flEllipsoid>` fluid
+   interaction model for details.
 
 .. _body-geom-user:
 
@@ -10414,6 +10424,8 @@ if omitted.
 .. _default-geom-fluidshape:
 
 .. _default-geom-fluidcoef:
+
+.. _default-geom-fluidmass:
 
 .. _default-geom-user:
 

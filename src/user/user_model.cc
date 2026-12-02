@@ -1244,6 +1244,11 @@ void mjCModel::ComputeSparseSizes() {
     }
   }
 
+  // fluid-based demotion: the added mass of ellipsoid-fluid geoms enters M
+  for (const auto* geom : geoms_) {
+    if (geom->spec.fluid_ellipsoid > 0) { body_simple_pre[geom->body->id] = 0; }
+  }
+
   // count dof_simplenum_pre
   int count = 0;
   for (int i = nv - 1; i >= 0; --i) {
@@ -4415,6 +4420,11 @@ void mjCModel::FinalizeSimple(mjModel* m) {
         m->body_simple[m->geom_bodyid[objid]] = 0;
       }
     }
+  }
+
+  // fluid-based demotion: the added mass of ellipsoid-fluid geoms enters M
+  for (int i = 0; i < m->ngeom; i++) {
+    if (m->geom_fluid[mjNFLUID * i] > 0) { m->body_simple[m->geom_bodyid[i]] = 0; }
   }
 
   // set dof_simplenum

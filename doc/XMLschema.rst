@@ -984,6 +984,9 @@
                :ref:`fluidcoef<body-geom-fluidcoef>`
 
             .. grid-item::
+               :ref:`fluidmass<body-geom-fluidmass>`
+
+            .. grid-item::
                :ref:`user<body-geom-user>`
 
 
@@ -5617,6 +5620,9 @@
 
             .. grid-item::
                :ref:`fluidcoef<default-geom-fluidcoef>`
+
+            .. grid-item::
+               :ref:`fluidmass<default-geom-fluidmass>`
 
             .. grid-item::
                :ref:`user<default-geom-user>`

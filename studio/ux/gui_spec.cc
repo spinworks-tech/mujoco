@@ -430,6 +430,7 @@ void ElementSpecGui(mjsElement* element, SpecEditor* editor) {
       FIELD(typeinertia, "selects between surface and volume inertia");
       FIELD(fluid_ellipsoid, "whether ellipsoid-fluid model is active");
       FIELD(fluid_coefs, "ellipsoid-fluid interaction coefs");
+      FIELD(fluid_mass, "added mass and inertia per unit fluid density (<0: shape)");
       FIELD(material, "name of material");
       FIELD(rgba, "rgba when material is omitted");
       FIELD(group, "group");

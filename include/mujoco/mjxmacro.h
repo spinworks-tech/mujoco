@@ -951,7 +951,7 @@
     X( geom_gap,             mjSC_IN,    0,          0,          0          ) \
     X( geom_surfacevel,      mjSC_IN,    0,          0,          0          ) \
     X( geom_adhesion,        mjSC_IN,    0,          0,          0          ) \
-    X( geom_fluid,           mjSC_INOUT, 0,          0,          0          ) \
+    X( geom_fluid,           mjSC_INOUT, 0,          mjSC_IN,    0          ) \
     X( site_bodyid,          mjSC_IN,    mjSC_IN,    mjSC_IN,    mjSC_IN    ) \
     X( site_sameframe,       mjSC_OUT,   mjSC_IN,    mjSC_IN,    mjSC_IN    ) \
     X( site_pos,             mjSC_IN,    mjSC_IN,    mjSC_IN,    mjSC_IN    ) \

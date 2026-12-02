@@ -1756,10 +1756,92 @@ void mj_crb(const mjModel* m, mjData* d) {
 }
 
 
+// add the added mass of the ellipsoid fluid model to M
+//   M multiplies qacc only: the rest of the body acceleration is in mj_fluidBias
+void mj_fluidInertia(const mjModel* m, mjData* d) {
+  int nbody = m->nbody, nv = m->nv;
+  mjtNum density = m->opt.density;
+  if (density <= 0 || !nv) {
+    return;
+  }
+
+  // sleep filtering
+  int sleep_filter = mjENABLED(mjENBL_SLEEP) && d->nv_awake < nv;
+
+  mj_markStack(d);
+  mjtNum* A = NULL;  // per-body 6x6 added inertia in the com-based frame, [rotation; translation]
+
+  for (int b=1; b < nbody; b++) {
+    if (m->body_mass[b] < mjMINVAL) {
+      continue;
+    }
+    for (int g=m->body_geomadr[b]; g < m->body_geomadr[b] + m->body_geomnum[b]; g++) {
+      const mjtNum* fluid = m->geom_fluid + mjNFLUID*g;
+      if (fluid[0] <= 0) {
+        continue;
+      }
+      if (!A) {
+        A = mjSTACKALLOC(d, 36*nbody, mjtNum);
+        mju_zero(A, 36*nbody);
+      }
+
+      // geom velocity in its own frame is x'*cvel, one row x per axis k:
+      //   rotation: [e_k, 0], translation: [r x e_k, e_k]; A += weight * x*x'
+      const mjtNum* xmat = d->geom_xmat + 9*g;
+      mjtNum r[3], x[12];
+      mji_sub3(r, d->geom_xpos + 3*g, d->subtree_com + 3*m->body_rootid[b]);
+      for (int k=0; k < 3; k++) {
+        mjtNum e[3] = {xmat[k], xmat[3+k], xmat[6+k]};
+        mju_zero(x, 12);
+        mji_copy3(x, e);
+        mji_cross(x+6, r, e);
+        mji_copy3(x+9, e);
+        mjtNum weight[2] = {density*fluid[0]*fluid[9+k], density*fluid[0]*fluid[6+k]};
+        for (int n=0; n < 2; n++) {
+          for (int i=0; i < 6; i++) {
+            mju_addToScl(A + 36*b + 6*i, x + 6*n, weight[n]*x[6*n+i], 6);
+          }
+        }
+      }
+    }
+  }
+
+  // no ellipsoid-fluid geoms
+  if (!A) {
+    mj_freeStack(d);
+    return;
+  }
+
+  // backward pass over bodies, accumulate composite added inertias
+  for (int b=nbody-1; b > 0; b--) {
+    if (m->body_parentid[b] > 0) {
+      mju_addTo(A + 36*m->body_parentid[b], A + 36*b, 36);
+    }
+  }
+
+  // M(i,j) += cdof_j * (A_body_i * cdof_i)
+  for (int i=0; i < nv; i++) {
+    if (m->dof_simplenum[i] ||
+        (sleep_filter && mj_sleepState(m, d, mjOBJ_DOF, i) == mjS_ASLEEP)) {
+      continue;
+    }
+    mjtNum buf[6];
+    mju_mulMatVec(buf, A + 36*m->dof_bodyid[i], d->cdof + 6*i, 6, 6);
+    int Madr_ij = m->M_rowadr[i] + m->M_rownnz[i] - 1;
+    for (int j=i; j >= 0; j = m->dof_parentid[j]) {
+      d->M[Madr_ij--] += mji_dot6(d->cdof + 6*j, buf);
+    }
+  }
+
+  mj_freeStack(d);
+}
+
+
 void mj_makeM(const mjModel* m, mjData* d) {
   TM_START;
   mj_crb(m, d);
   mj_tendonArmature(m, d);
+  mj_fluidInertia(m, d);
   TM_END(mjTIMER_POS_INERTIA);
 }
 
@@ -2902,6 +2984,72 @@ void mj_rnePostConstraint(const mjModel* m, mjData* d) {
 
   // mark as computed
   d->flg_rnepost = 1;
+}
+
+
+// add bias force due to the added mass of the ellipsoid fluid model:
+//   added inertia times the rate of the geom's local relative velocity at qacc = 0
+// ponytail: explicit, not in the implicit integrators' derivatives
+void mj_fluidBias(const mjModel* m, mjData* d, mjtNum* qfrc) {
+  int nbody = m->nbody;
+  mjtNum density = m->opt.density;
+  if (density <= 0 || !m->nv) {
+    return;
+  }
+
+  mj_markStack(d);
+  mjtNum* cacc = NULL;  // velocity-dependent com-based body accelerations (qacc = 0, no gravity)
+  mjtNum *jac = NULL, *qtmp = NULL;
+
+  for (int b=1; b < nbody; b++) {
+    if (m->body_mass[b] < mjMINVAL) {
+      continue;
+    }
+    for (int g=m->body_geomadr[b]; g < m->body_geomadr[b] + m->body_geomnum[b]; g++) {
+      const mjtNum* fluid = m->geom_fluid + mjNFLUID*g;
+      if (fluid[0] <= 0) {
+        continue;
+      }
+
+      // cacc = cacc_parent + cdof_dot * qvel
+      if (!cacc) {
+        cacc = mjSTACKALLOC(d, 6*nbody, mjtNum);
+        jac = mjSTACKALLOC(d, 6*m->nv, mjtNum);
+        qtmp = mjSTACKALLOC(d, m->nv, mjtNum);
+        mju_zero(cacc, 6);
+        for (int k=1; k < nbody; k++) {
+          int bda = m->body_dofadr[k];
+          mju_mulDofVec(cacc + 6*k, d->cdof_dot + 6*bda, d->qvel + bda, m->body_dofnum[k]);
+          mju_addTo(cacc + 6*k, cacc + 6*m->body_parentid[k], 6);
+        }
+      }
+
+      // local rate: spatial acceleration + ang_vel x wind
+      const mjtNum* xmat = d->geom_xmat + 9*g;
+      mjtNum lacc[6], lvel[6], lwind[3], tmp[3], lfrc[6], frc[6];
+      mju_transformSpatial(lacc, cacc + 6*b, 0, d->geom_xpos + 3*g,
+                           d->subtree_com + 3*m->body_rootid[b], xmat);
+      mj_objectVelocity(m, d, mjOBJ_GEOM, g, lvel, 1);
+      mji_mulMatTVec3(lwind, xmat, m->opt.wind);
+      mji_cross(tmp, lvel, lwind);
+      mji_addTo3(lacc+3, tmp);
+
+      // added inertia times local rate, rotate to global orientation, apply
+      for (int k=0; k < 3; k++) {
+        lfrc[k] = density*fluid[0]*fluid[9+k]*lacc[k];
+        lfrc[3+k] = density*fluid[0]*fluid[6+k]*lacc[3+k];
+      }
+      mji_mulMatVec3(frc, xmat, lfrc);
+      mji_mulMatVec3(frc+3, xmat, lfrc+3);
+
+      // qfrc += J' * [torque; force], J = [jacr; jacp] (mj_applyFT is outside engine_core)
+      mj_jac(m, d, jac + 3*m->nv, jac, d->geom_xpos + 3*g, b);
+      mju_mulMatTVec(qtmp, jac, frc, 6, m->nv);
+      mju_addTo(qfrc, qtmp, m->nv);
+    }
+  }
+
+  mj_freeStack(d);
 }
 
 

@@ -2169,6 +2169,7 @@ typedef struct mjsGeom_ {          // geom specification
   // fluid forces
   mjtNum fluid_ellipsoid;          // whether ellipsoid-fluid model is active
   mjtNum fluid_coefs[5];           // ellipsoid-fluid interaction coefs
+  mjtNum fluid_mass[6];            // added mass and inertia per unit fluid density (<0: shape)
 
   // visual
   mjString* material;              // name of material

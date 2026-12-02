@@ -498,7 +498,7 @@ to change.
        Determines the size of ``mjModel.{jnt,tendon}_{stiffness,damping}poly``. See
        :ref:`polynomial forces<gePolynomial>`.
    * - ``mjNFLUID``
-     - 12
+     - 18
      - The number of per-geom fluid interaction parameters required by the ellipsoidal model.
    * - ``mjNREF``
      - 2
