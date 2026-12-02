@@ -40,7 +40,8 @@ generate_matrix() {
     local file=".github/workflows/build_matrix.json"
     local matrix
     local bazel_matrix
-    if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+    # Release tags (v*) build the core set too: it has the wheels the release ships.
+    if [[ "${GITHUB_EVENT_NAME}" == "pull_request" || "${GITHUB_REF:-}" == refs/tags/v* ]]; then
         matrix="$(jq -c '{include: [.include[] | select(.tier == "core") | del(.tier)]}' "${file}")"
         bazel_matrix="$(jq -c '{include: [.bazel[] | select(.tier == "core") | del(.tier)]}' "${file}")"
     else
