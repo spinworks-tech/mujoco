@@ -408,8 +408,10 @@ TEST_F(EllipsoidFluidTest, FluidMassAttribute) {
 
   // heave is computed from the shape: half the displaced volume of a sphere
   mjtNum shape = 0.5 * 4.0 / 3.0 * mjPI * 1e-3;
-  std::vector<mjtNum> expected = {0.0055, 0.0127, shape, 0.0001, 0.0002, 0.0003};
-  EXPECT_THAT(AsVector(m->geom_fluid + 6, 6), ::testing::Pointwise(::testing::DoubleNear(1e-8), expected));
+  std::vector<mjtNum> expected = {0.0055, 0.0127, shape,
+                                  0.0001, 0.0002, 0.0003};
+  EXPECT_THAT(AsVector(m->geom_fluid + 6, 6),
+              ::testing::Pointwise(::testing::DoubleNear(1e-8), expected));
 
   // mj_setConst keeps the given values when the geom is resized
   m->geom_size[0] = 0.2;
@@ -424,7 +426,8 @@ TEST_F(EllipsoidFluidTest, FluidMassAttribute) {
   EXPECT_NEAR(d->qacc[1], 1 / (10 + 12.7), 1e-9);
 
   // the attribute is saved
-  MjModelPtr saved = LoadModelFromString(SaveAndReadXml(m.get()).c_str(), error, sizeof(error));
+  MjModelPtr saved = LoadModelFromString(SaveAndReadXml(m.get()).c_str(), error,
+                                         sizeof(error));
   ASSERT_THAT(saved.get(), NotNull()) << error;
   EXPECT_THAT(AsVector(saved->geom_fluid + 12, 6),
               ElementsAre(0.0055, 0.0127, -1, 0.0001, 0.0002, 0.0003));
@@ -488,8 +491,9 @@ static constexpr char kAddedMassChain[] = R"(
 </mujoco>
 )";
 
-// without drag, the body and the fluid moving with it conserve kinetic energy: this holds only
-// if the added mass in M and the velocity-dependent added-mass forces are consistent
+// without drag, the body and the fluid moving with it conserve kinetic energy:
+// this holds only if the added mass in M and the velocity-dependent added-mass
+// forces are consistent
 TEST_F(EllipsoidFluidTest, AddedMassConservesEnergy) {
   char error[1024];
   MjModelPtr m = LoadModelFromString(kAddedMassChain, error, sizeof(error));
