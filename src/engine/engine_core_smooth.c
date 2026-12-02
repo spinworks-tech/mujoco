@@ -29,7 +29,6 @@
 #include "engine/engine_memory.h"
 #include "engine/engine_simd.h"
 #include "engine/engine_sleep.h"
-#include "engine/engine_support.h"
 #include "engine/engine_util_blas.h"
 #include "engine/engine_util_errmem.h"
 #include "engine/engine_util_misc.h"
@@ -3000,6 +2999,7 @@ void mj_fluidBias(const mjModel* m, mjData* d, mjtNum* qfrc) {
 
   mj_markStack(d);
   mjtNum* cacc = NULL;  // velocity-dependent com-based body accelerations (qacc = 0, no gravity)
+  mjtNum *jac = NULL, *qtmp = NULL;
 
   for (int b=1; b < nbody; b++) {
     if (m->body_mass[b] < mjMINVAL) {
@@ -3014,6 +3014,8 @@ void mj_fluidBias(const mjModel* m, mjData* d, mjtNum* qfrc) {
       // cacc = cacc_parent + cdof_dot * qvel
       if (!cacc) {
         cacc = mjSTACKALLOC(d, 6*nbody, mjtNum);
+        jac = mjSTACKALLOC(d, 6*m->nv, mjtNum);
+        qtmp = mjSTACKALLOC(d, m->nv, mjtNum);
         mju_zero(cacc, 6);
         for (int k=1; k < nbody; k++) {
           int bda = m->body_dofadr[k];
@@ -3039,7 +3041,11 @@ void mj_fluidBias(const mjModel* m, mjData* d, mjtNum* qfrc) {
       }
       mji_mulMatVec3(frc, xmat, lfrc);
       mji_mulMatVec3(frc+3, xmat, lfrc+3);
-      mj_applyFT(m, d, frc+3, frc, d->geom_xpos + 3*g, b, qfrc);
+
+      // qfrc += J' * [torque; force], J = [jacr; jacp] (mj_applyFT is outside engine_core)
+      mj_jac(m, d, jac + 3*m->nv, jac, d->geom_xpos + 3*g, b);
+      mju_mulMatTVec(qtmp, jac, frc, 6, m->nv);
+      mju_addTo(qfrc, qtmp, m->nv);
     }
   }
 
