@@ -71,7 +71,7 @@
       "cmake_args": "-G Ninja -DMUJOCO_HARDEN:BOOL=ON -DMUJOCO_BUILD_STUDIO:BOOL=ON -DMUJOCO_USE_FILAMENT:BOOL=ON -DUSE_STATIC_LIBCXX:BOOL=OFF -DCMAKE_CXX_FLAGS=-Wno-error=deprecated-declarations",
       "tmpdir": "/tmp",
       "ccache": true,
-      "tier": "core"
+      "tier": "full"
     },
     {
       "os": "windows-2025",
@@ -118,7 +118,7 @@
       "label": "macos-15-arm64-bazel",
       "bazel_version": "",
       "disk_cache": true,
-      "tier": "core"
+      "tier": "full"
     }
   ]
 }
