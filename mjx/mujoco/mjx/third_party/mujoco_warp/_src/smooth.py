@@ -1568,8 +1568,8 @@ def _fluid_inertia_body(
   # Model:
   opt_density: wp.array[float],
   body_rootid: wp.array[int],
-  body_geomnum: wp.array[int],
-  body_geomadr: wp.array[int],
+  body_fluid_geomnum: wp.array[int],
+  body_fluid_geomadr: wp.array[int],
   body_mass: wp.array2d[float],
   geom_fluid: wp.array3d[float],
   # Data in:
@@ -1586,7 +1586,7 @@ def _fluid_inertia_body(
 
   if bodyid > 0 and density > 0.0 and body_mass[worldid % body_mass.shape[0], bodyid] >= MJ_MINVAL:
     com = subtree_com_in[worldid, body_rootid[bodyid]]
-    for geomid in range(body_geomadr[bodyid], body_geomadr[bodyid] + body_geomnum[bodyid]):
+    for geomid in range(body_fluid_geomadr[bodyid], body_fluid_geomadr[bodyid] + body_fluid_geomnum[bodyid]):
       fluid_id = worldid % geom_fluid.shape[0]
       coef = geom_fluid[fluid_id, geomid, 0]
       if coef <= 0.0:
@@ -1664,8 +1664,8 @@ def fluid_inertia(m: Model, d: Data):
     inputs=[
       m.opt.density,
       m.body_rootid,
-      m.body_geomnum,
-      m.body_geomadr,
+      m.body_fluid_geomnum,
+      m.body_fluid_geomadr,
       m.body_mass,
       m.geom_fluid,
       d.geom_xpos,
@@ -3138,8 +3138,8 @@ def _fluid_bias(
   opt_wind: wp.array[wp.vec3],
   opt_density: wp.array[float],
   body_rootid: wp.array[int],
-  body_geomnum: wp.array[int],
-  body_geomadr: wp.array[int],
+  body_fluid_geomnum: wp.array[int],
+  body_fluid_geomadr: wp.array[int],
   body_mass: wp.array2d[float],
   geom_fluid: wp.array3d[float],
   # Data in:
@@ -3165,7 +3165,7 @@ def _fluid_bias(
     ang_vel = wp.spatial_top(cvel_in[worldid, bodyid])
     cacc = cacc_in[worldid, bodyid]
     acc_ang = wp.spatial_top(cacc)
-    for geomid in range(body_geomadr[bodyid], body_geomadr[bodyid] + body_geomnum[bodyid]):
+    for geomid in range(body_fluid_geomadr[bodyid], body_fluid_geomadr[bodyid] + body_fluid_geomnum[bodyid]):
       fluid_id = worldid % geom_fluid.shape[0]
       coef = geom_fluid[fluid_id, geomid, 0]
       if coef <= 0.0:
@@ -3223,8 +3223,8 @@ def fluid_bias(m: Model, d: Data, qfrc: wp.array2d[float]):
       m.opt.wind,
       m.opt.density,
       m.body_rootid,
-      m.body_geomnum,
-      m.body_geomadr,
+      m.body_fluid_geomnum,
+      m.body_fluid_geomadr,
       m.body_mass,
       m.geom_fluid,
       d.xipos,

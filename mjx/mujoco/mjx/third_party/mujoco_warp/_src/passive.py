@@ -495,8 +495,8 @@ def _fluid_force(
   opt_density: wp.array[float],
   opt_viscosity: wp.array[float],
   body_rootid: wp.array[int],
-  body_geomnum: wp.array[int],
-  body_geomadr: wp.array[int],
+  body_fluid_geomnum: wp.array[int],
+  body_fluid_geomadr: wp.array[int],
   body_mass: wp.array2d[float],
   body_inertia: wp.array2d[wp.vec3],
   geom_type: wp.array[int],
@@ -545,8 +545,8 @@ def _fluid_force(
     force_global = wp.vec3(0.0)
     torque_global = wp.vec3(0.0)
 
-    start = body_geomadr[bodyid]
-    count = body_geomnum[bodyid]
+    start = body_fluid_geomadr[bodyid]
+    count = body_fluid_geomnum[bodyid]
 
     for i in range(count):
       geomid = start + i
@@ -733,8 +733,8 @@ def _fluid(m: Model, d: Data):
       m.opt.density,
       m.opt.viscosity,
       m.body_rootid,
-      m.body_geomnum,
-      m.body_geomadr,
+      m.body_fluid_geomnum,
+      m.body_fluid_geomadr,
       m.body_mass,
       m.body_inertia,
       m.geom_type,
