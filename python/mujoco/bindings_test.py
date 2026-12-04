@@ -589,6 +589,23 @@ class MuJoCoBindingsTest(parameterized.TestCase):
         4,
     )
 
+  @parameterized.product(field=('bv', 'bvactive'), copied=(False, True))
+  def test_mjvisual_bounding_volume_colors(self, field, copied):
+    model = mujoco.MjModel.from_xml_string('''
+        <mujoco>
+          <visual><rgba bv=".1 .2 .3 .4" bvactive=".5 .6 .7 .8"/></visual>
+        </mujoco>
+    ''')
+    rgba = copy.copy(model.vis.rgba) if copied else model.vis.rgba
+    expected = [0.1, 0.2, 0.3, 0.4] if field == 'bv' else [0.5, 0.6, 0.7, 0.8]
+    color = getattr(rgba, field)
+    self.assertEqual(color.shape, (4,))
+    np.testing.assert_allclose(color, expected)
+    color[:] = [0.9, 0.8, 0.7, 0.6]
+    np.testing.assert_allclose(getattr(rgba, field), [0.9, 0.8, 0.7, 0.6])
+    if copied:
+      np.testing.assert_allclose(getattr(model.vis.rgba, field), expected)
+
   def test_mjvisual_repr(self):
     # Regression test for issue #2488.
     vis_repr = repr(self.model.vis)
@@ -2363,6 +2380,30 @@ Euler integrator, semi-implicit in velocity.
     np.testing.assert_array_equal(data1.qpos, data2.qpos)
     self.assertIsNot(data1.model, data2.model)
     self.assertNotEqual(data1.model._address, data2.model._address)
+
+  @parameterized.parameters(False, True)
+  def test_deepcopy_mjdata_preserves_shared_model(self, model_first):
+    data1 = mujoco.MjData(self.model)
+    data2 = mujoco.MjData(self.model)
+    data1.qpos[:] = 0.25
+    data2.qpos[:] = 0.5
+    original = [self.model, data1, data2]
+    if not model_first:
+      original.reverse()
+
+    copied = copy.deepcopy(original)
+    if not model_first:
+      copied.reverse()
+    model, copied_data1, copied_data2 = copied
+
+    self.assertIs(copied_data1.model, model)
+    self.assertIs(copied_data2.model, model)
+    self.assertIsNot(model, self.model)
+    np.testing.assert_array_equal(copied_data1.qpos, data1.qpos)
+    np.testing.assert_array_equal(copied_data2.qpos, data2.qpos)
+    copied_data1.qpos[:] = 0.75
+    np.testing.assert_array_equal(data1.qpos, 0.25)
+    np.testing.assert_array_equal(copied_data2.qpos, 0.5)
 
   def test_texture_size(self):
     model = mujoco.MjModel.from_xml_string(TEST_XML_TEXTURE)

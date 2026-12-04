@@ -33,6 +33,28 @@ extern "C" {
 MJAPI mjtNum mju_wrap(mjtNum wpnt[6], const mjtNum x0[3], const mjtNum x1[3], const mjtNum xpos[3],
                       const mjtNum xmat[9], mjtNum radius, int type, const mjtNum side[3]);
 
+// planar wrap over a chain of m circles: the shortest path from end0 to end1 that is homotopic, in
+// the plane minus the circles, to the polyline through the sidesites projected onto their circles;
+// circles are visited in order, and lifted off when the path does not touch them; returns length
+//  input:  end[4]: endpoints, center[2*m], radius[m]: circles, side[2*m]: sidesites
+//  output: pnt[4*m]: entry and exit points on each circle, angle[m]: signed arc angle on each circle
+//          (counterclockwise is positive), active[m]: 1 if the path touches the circle,
+//          dir[2*(m+1)]: unit directions of the straight segments of the path, in order
+//  scratch: 6*(2*m+2)^2 mjtNums, iscratch: 4*(2*m+2)^2 ints
+MJAPI mjtNum mju_wrapChain(mjtNum* pnt, mjtNum* angle, int* active, mjtNum* dir,
+                           const mjtNum end[4], int m, const mjtNum* center, const mjtNum* radius,
+                           const mjtNum* side, mjtNum* scratch, int* iscratch);
+
+// planar wrap over a chain of m circles that starts on a circle: as mju_wrapChain, but the
+// polyline through the side sites starts at center0, and the path leaves the start circle with
+// center end[0..1] and radius r0 in orientation o0 (1: counterclockwise, -1: clockwise), writing
+// the point where it leaves it to start[2]; if r0 is 0, the path starts at the point end[0..1]
+MJAPI mjtNum mju_wrapChainCircle(mjtNum* pnt, mjtNum* angle, int* active, mjtNum* dir,
+                                 mjtNum start[2], const mjtNum end[4], const mjtNum center0[2],
+                                 mjtNum r0, int o0, int m, const mjtNum* center,
+                                 const mjtNum* radius, const mjtNum* side, mjtNum* scratch,
+                                 int* iscratch);
+
 // normalized muscle length-gain curve
 MJAPI mjtNum mju_muscleGainLength(mjtNum length, mjtNum lmin, mjtNum lmax);
 
@@ -70,6 +92,11 @@ mjDCMotorSlots mj_dcmotorSlots(const mjtNum* dynprm, const mjtNum* gainprm);
 
 // all 3 semi-axes of a geom
 MJAPI void mju_geomSemiAxes(mjtNum semiaxes[3], const mjtNum size[3], mjtGeom type);
+
+// return 1 if geom type is a compact convex shape (sphere through mesh), 0 otherwise
+static inline int mju_isCompactConvexGeom(int type) {
+  return type >= mjGEOM_SPHERE && type <= mjGEOM_MESH;
+}
 
 // return 1 if point is inside a primitive geom, 0 otherwise
 int mju_insidePrimitive(const mjtNum pos[3], const mjtNum mat[9], const mjtNum size[3],
@@ -186,6 +213,44 @@ static inline void mju_flexCellLocal(int ijk[3], mjtNum local[3], const mjtNum c
   ijk[0] = ci;
   ijk[1] = cj;
   ijk[2] = ck;
+}
+
+// evaluate 2D face tangent vectors (t1, t2) at face center (0.5, 0.5)
+static inline void mju_flexFaceCenterTangents(mjtNum t1[3], mjtNum t2[3],
+                                              const mjtNum* xpos_f, int order) {
+  if (order == 1) {
+    for (int c=0; c < 3; c++) {
+      t1[c] = ((-0.5*xpos_f[0+c] - 0.5*xpos_f[3+c]) +
+               0.5*xpos_f[6+c]) + 0.5*xpos_f[9+c];
+      t2[c] = ((-0.5*xpos_f[0+c] + 0.5*xpos_f[3+c]) -
+               0.5*xpos_f[6+c]) + 0.5*xpos_f[9+c];
+    }
+    return;
+  }
+  t1[0] = t1[1] = t1[2] = 0;
+  t2[0] = t2[1] = t2[2] = 0;
+  int idx = 0;
+  for (int l0=0; l0 <= order; l0++) {
+    for (int l1=0; l1 <= order; l1++) {
+      mjtNum grad0 = mju_flexDphi(0.5, l0, order) * mju_flexPhi(0.5, l1, order);
+      mjtNum grad1 = mju_flexPhi(0.5, l0, order) * mju_flexDphi(0.5, l1, order);
+      for (int c=0; c < 3; c++) {
+        t1[c] += xpos_f[3*idx+c] * grad0;
+        t2[c] += xpos_f[3*idx+c] * grad1;
+      }
+      idx++;
+    }
+  }
+}
+
+// return 1 if the 3 translational cdof axes starting at dof da form the 3x3 identity matrix
+static inline int mju_cdofSlideIsEye(const mjtNum* cdof, int da) {
+  const mjtNum* c0 = cdof + 6*(da+0) + 3;
+  const mjtNum* c1 = cdof + 6*(da+1) + 3;
+  const mjtNum* c2 = cdof + 6*(da+2) + 3;
+  return c0[0] == 1 && c0[1] == 0 && c0[2] == 0 &&
+         c1[0] == 0 && c1[1] == 1 && c1[2] == 0 &&
+         c2[0] == 0 && c2[1] == 0 && c2[2] == 1;
 }
 // ----------------------------- Base64 ------------------------------------------------------------
 

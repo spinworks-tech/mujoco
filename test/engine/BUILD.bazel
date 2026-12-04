@@ -138,6 +138,7 @@ cc_test(
     data = ["//test/engine/testdata/collision_convex:test_mjcf"],
     deps = [
         "//:mujoco",
+        "//src/engine:ccd_deps",
         "//src/engine:engine_collision_convex",
         "//test:fixture",
         "@googletest//:gtest_main",
@@ -244,6 +245,7 @@ cc_test(
     ],
     cxxopts = ["-std=c++20"],
     data = [
+        "//model/tendon",
         "//test/engine/testdata:actuation/orientation.xml",
         "//test/engine/testdata:actuation/refsite.xml",
         "//test/engine/testdata:actuation/refsite_free.xml",
@@ -559,6 +561,7 @@ cc_test(
     data = [
         "//model/flex",
         "//model/slider_crank",
+        "//model/tendon",
         "//test/engine/testdata:derivative/dcmotor.xml",
         "//test/engine/testdata:flex_setconst.xml",
         "//test/engine/testdata/core_constraint:test_mjcf",
@@ -875,6 +878,7 @@ cc_test(
     ],
     deps = [
         "//:libmujoco_hdrs",
+        "//src/engine:engine_vis",
         "//test:fixture",
         "@googletest//:gtest_main",
     ],

@@ -499,6 +499,12 @@ The following table compares feature support between MJX-Warp and MJX-JAX compar
    * - :ref:`Condim <coContact>`
      - All
      - 1, 3, 4, 6 (1 is not supported with ``ELLIPTIC``)
+   * - :ref:`Friction mixing <option-fricmix>`
+     - All
+     - All
+   * - :ref:`Solver mixing <option-solmix>`
+     - All
+     - All
    * - :ref:`Solver <mjtSolver>`
      - All except ``PGS``, ``noslip``
      - ``CG``, ``NEWTON``
@@ -507,7 +513,7 @@ The following table compares feature support between MJX-Warp and MJX-JAX compar
      - :ref:`flInertia` only
    * - :ref:`Tendon Wrapping <mjtWrap>`
      - All
-     - ``JOINT``, ``SITE``, ``PULLEY``, ``SPHERE``, ``CYLINDER``
+     - ``JOINT``, ``SITE``, ``PULLEY``, ``SPHERE``, ``CYLINDER``, ``SPOOL``
    * - :ref:`Tendons <tendon>`
      - All
      - :ref:`Fixed <tendon-fixed>`, :ref:`Spatial <tendon-spatial>`

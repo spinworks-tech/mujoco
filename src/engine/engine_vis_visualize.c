@@ -24,6 +24,7 @@
 #include <mujoco/mjsan.h>  // IWYU pragma: keep
 #include <mujoco/mjvisualize.h>
 #include "engine/engine_array_safety.h"
+#include "engine/engine_core_smooth.h"
 #include "engine/engine_core_util.h"
 #include "engine/engine_memory.h"
 #include "engine/engine_name.h"
@@ -1336,11 +1337,14 @@ int mjv_isCatenary(const mjModel* m, const mjData* d, int i, mjtNum* length) {
                                d->plastic + m->tendon_plasticadr[i] :
                                m->tendon_lengthspring + 2*i;
 
-  // tendon has a deadband spring
-  int limitedspring =
-    has_stiffness                         &&    // positive stiffness
+  // cable: spatial tendon with spring range [0, L], L > 0 (damper does not act while slack)
+  int is_cable =
+    m->tendon_type[i] == mjTENDON_SPATIAL &&    // spatial tendon
     lengthspring[0] == 0                  &&    // range lower-bound is 0
     lengthspring[1] > 0;                        // range upper-bound is positive
+
+  // tendon is a cable with positive stiffness
+  int limitedspring = has_stiffness && is_cable;
 
   // tendon has a simple length constraint, but is currently not limited
   mjtNum ten_length = d->ten_length[i];
@@ -1360,7 +1364,7 @@ int mjv_isCatenary(const mjModel* m, const mjData* d, int i, mjtNum* length) {
     mju_norm3(m->opt.gravity) > mjMINVAL  &&    // gravity strictly nonzero
     m->tendon_num[i] == 2                 &&    // only two sites on the tendon
     (limitedspring != limitedconstraint)  &&    // either spring or constraint length limits
-    !has_damping                          &&    // no damping
+    (is_cable || !has_damping)            &&    // no slack damping
     m->tendon_frictionloss[i] == 0;             // no frictionloss
 
   // no actuator
@@ -1497,6 +1501,78 @@ int mjv_geodesic(mjtNum* pts, int npts, const mjtNum xpos[3], const mjtNum xmat[
 }
 
 
+// points along the turns of a spool wrap of tendon i, from the wrap point at address adr of the
+// path in mjData to the next; returns number of points, 0 if the wrap is not a spool wrap
+int mjv_spool(const mjModel* m, const mjData* d, int i, int adr, mjtNum* pts, int npts) {
+  int wrapadr = m->tendon_adr[i], wrapend = wrapadr + m->tendon_num[i];
+  int p = d->ten_wrapadr[i], pend = p + d->ten_wrapnum[i];
+
+  // walk the wrap objects in lockstep with the path computed by mj_tendon, up to adr
+  for (; wrapadr < wrapend && p < adr; wrapadr++) {
+    int type = m->wrap_type[wrapadr];
+    if (type == mjWRAP_PULLEY || type == mjWRAP_SITE) {
+      p++;
+    } else if (p < pend && d->wrap_obj[p] == m->wrap_objid[wrapadr]) {
+      p += 2;
+    }
+  }
+
+  // not the first wrap point of a spool wrap: nothing to do
+  if (p != adr || wrapadr >= wrapend || m->wrap_type[wrapadr] != mjWRAP_SPOOL ||
+      d->wrap_obj[adr] != m->wrap_objid[wrapadr] || !pts || npts < 2) {
+    return 0;
+  }
+
+  // arc from the anchor, the wrap points and the reference point
+  int geomid = m->wrap_objid[wrapadr];
+  const mjtNum* xpos = d->geom_xpos + 3*geomid;
+  const mjtNum* xmat = d->geom_xmat + 9*geomid;
+  mjtNum radius = m->geom_size[3*geomid];
+  const mjtNum* ref = m->wrap_type[wrapadr+1] == mjWRAP_SITE
+                          ? d->site_xpos + 3*m->wrap_objid[wrapadr+1]
+                          : d->geom_xpos + 3*m->wrap_objid[wrapadr+1];
+  const mjtNum* x[4] = {d->site_xpos + 3*m->wrap_objid[wrapadr-1], d->wrap_xpos + 3*adr,
+                        d->wrap_xpos + 3*adr + 3, ref};
+  mjtNum loc[4][3];
+  for (int k=0; k < 4; k++) {
+    mjtNum dif[3];
+    mju_sub3(dif, x[k], xpos);
+    mju_mulMatTVec3(loc[k], xmat, dif);
+  }
+  mjtNum wind = mj_spoolChainWind(m, d, wrapadr, loc[0], loc[3]);
+  mjtNum arc = mj_spoolChainArc(wind, loc[0], loc[1], loc[2], loc[3]);
+
+  // segments per turn: from the quality setting, reduced down to 16 if the turns do not fit;
+  // whole turns are left out if they do not fit at 16 segments per turn
+  mjtNum turns = mju_abs(arc) / (2*mjPI);
+  mjtNum maxturns = (npts - 1) / 16.0;
+  if (turns > maxturns) {
+    mjtNum nskip = mju_min(mju_ceil(turns - maxturns), mju_floor(turns));
+    turns -= nskip;
+    arc -= (arc > 0 ? 1 : -1) * 2*mjPI*nskip;
+  }
+  mjtNum nslice = turns > mjMINVAL ? mju_min(m->vis.quality.numslices, (npts-1) / turns) : 1;
+  int nsegments = mjMAX(1, mjMIN(npts-1, (int)mju_ceil(turns*nslice)));
+
+  // points along the helix: the angle and the height are linear along it
+  mjtNum angle = mju_atan2(loc[1][1], loc[1][0]);
+  for (int k=1; k < nsegments; k++) {
+    mjtNum t = (mjtNum)k / nsegments;
+    mjtNum vec[3] = {radius*mju_cos(angle + t*arc),
+                     radius*mju_sin(angle + t*arc),
+                     loc[1][2] + t*(loc[2][2] - loc[1][2])};
+    mju_mulMatVec3(pts+3*k, xmat, vec);
+    mju_addTo3(pts+3*k, xpos);
+  }
+
+  // start and end points
+  mju_copy3(pts, d->wrap_xpos + 3*adr);
+  mju_copy3(pts+3*nsegments, d->wrap_xpos + 3*adr + 3);
+
+  return nsegments + 1;
+}
+
+
 
 static void addSpatialTendonGeoms(const mjModel* m, mjData* d, const mjvOption* vopt, int catmask,
                                   mjvScene* scn) {
@@ -1520,13 +1596,19 @@ static void addSpatialTendonGeoms(const mjModel* m, mjData* d, const mjvOption* 
     if (!draw_catenary) {
       for (int j=d->ten_wrapadr[i]; j < d->ten_wrapadr[i]+d->ten_wrapnum[i]-1; j++) {
         if (d->wrap_obj[j] != -2 && d->wrap_obj[j+1] != -2) {
-          mjtNum pts[3*mjMAXCURVE];
+          mjtNum pts[3*mjMAXSPOOL];
           int npoints;
-          if (d->wrap_obj[j] >= 0 && d->wrap_obj[j+1] >= 0) {
+          // same geom: arc, otherwise straight (e.g. between geoms in a chain)
+          if (d->wrap_obj[j] >= 0 && d->wrap_obj[j+1] == d->wrap_obj[j]) {
             int ngeodesic = mjMIN(m->vis.quality.numslices + 1, mjMAXCURVE);
             int gid = d->wrap_obj[j];
-            npoints = mjv_geodesic(pts, ngeodesic, d->geom_xpos+3*gid, d->geom_xmat+9*gid,
-                                   m->geom_size[3*gid], m->geom_type[gid], d->wrap_xpos+3*j-3);
+
+            // spool: all turns, otherwise geodesic
+            npoints = mjv_spool(m, d, i, j, pts, mjMAXSPOOL);
+            if (!npoints) {
+              npoints = mjv_geodesic(pts, ngeodesic, d->geom_xpos+3*gid, d->geom_xmat+9*gid,
+                                     m->geom_size[3*gid], m->geom_type[gid], d->wrap_xpos+3*j-3);
+            }
           } else {
             mju_copy3(pts+0, d->wrap_xpos+3*j);
             mju_copy3(pts+3, d->wrap_xpos+3*j+3);
@@ -2233,11 +2315,6 @@ static void addPerturbGeoms(const mjModel* m, mjData* d, const mjvOption* vopt,
   }
 
   if ((pert->active | pert->active2) & mjPERT_ROTATE) {
-    mjvGeom* thisgeom = acquireGeom(scn, pert->select, mjCAT_DECOR, mjOBJ_UNKNOWN);
-    if (!thisgeom) {
-      return;
-    }
-
     // prepare color, use inertia color
     float rgba[4];
     mixcolor(rgba, m->vis.rgba.inertia,
@@ -2261,9 +2338,27 @@ static void addPerturbGeoms(const mjModel* m, mjData* d, const mjvOption* vopt,
     mjtNum mat[9];
     mju_quat2Mat(mat, pert->refquat);
     mju_addTo3(pos, d->xipos+3*pert->select);
-    mjv_initGeom(thisgeom, mjGEOM_LINEBOX, sz, pos, mat, rgba);
 
-    releaseGeom(&thisgeom, scn);
+    // box corners in world frame
+    mjtNum corner[8][3];
+    for (int i=0; i < 8; i++) {
+      mjtNum local[3] = {(i & 1 ? sz[0] : -sz[0]),
+                         (i & 2 ? sz[1] : -sz[1]),
+                         (i & 4 ? sz[2] : -sz[2])};
+      mju_mulMatVec3(corner[i], mat, local);
+      mju_addTo3(corner[i], pos);
+    }
+
+    // box edges as thin capsules (line primitives are too thin in some renderers)
+    mjtNum width = 0.5 * scl * m->vis.scale.constraint;
+    for (int i=0; i < 8; i++) {
+      for (int bit=1; bit < 8; bit <<= 1) {
+        if (!(i & bit)) {
+          addConnector(scn, mjGEOM_CAPSULE, width, corner[i], corner[i | bit], rgba,
+                       pert->select, mjCAT_DECOR, mjOBJ_UNKNOWN);
+        }
+      }
+    }
   }
 }
 
@@ -2629,13 +2724,19 @@ static void addActuatorGeoms(const mjModel* m, mjData* d, const mjvOption* vopt,
     else if (m->actuator_trntype[i] == mjTRN_TENDON && d->ten_wrapnum[j]) {
       for (int k=d->ten_wrapadr[j]; k < d->ten_wrapadr[j]+d->ten_wrapnum[j]-1; k++) {
         if (d->wrap_obj[k] != -2 && d->wrap_obj[k+1] != -2) {
-          mjtNum pts[3*mjMAXCURVE];
+          mjtNum pts[3*mjMAXSPOOL];
           int npoints;
-          if (d->wrap_obj[k] >= 0 && d->wrap_obj[k+1] >= 0) {
+          // same geom: arc, otherwise straight (e.g. between geoms in a chain)
+          if (d->wrap_obj[k] >= 0 && d->wrap_obj[k+1] == d->wrap_obj[k]) {
             int ngeodesic = mjMIN(m->vis.quality.numslices + 1, mjMAXCURVE);
             int gid = d->wrap_obj[k];
-            npoints = mjv_geodesic(pts, ngeodesic, d->geom_xpos+3*gid, d->geom_xmat+9*gid,
-                                   m->geom_size[3*gid], m->geom_type[gid], d->wrap_xpos+3*k-3);
+
+            // spool: all turns, otherwise geodesic
+            npoints = mjv_spool(m, d, j, k, pts, mjMAXSPOOL);
+            if (!npoints) {
+              npoints = mjv_geodesic(pts, ngeodesic, d->geom_xpos+3*gid, d->geom_xmat+9*gid,
+                                     m->geom_size[3*gid], m->geom_type[gid], d->wrap_xpos+3*k-3);
+            }
           } else {
             mju_copy3(pts+0, d->wrap_xpos+3*k);
             mju_copy3(pts+3, d->wrap_xpos+3*k+3);
@@ -3370,8 +3471,10 @@ void mjv_updateCamera(const mjModel* m, const mjData* d, mjvCamera* cam, mjvScen
   mjtNum headpos[3], forward[3], up[3], right[3];
   mjv_cameraFrame(headpos, forward, up, right, d, cam);
 
-  // get ipd, orthographic
+  // get ipd, projection, lens distortion
   int orthographic = 0;
+  int projection = mjPROJ_PERSPECTIVE;
+  const float* distortion = NULL;
   mjtNum ipd;
 
   switch (cam->type) {
@@ -3379,12 +3482,15 @@ void mjv_updateCamera(const mjModel* m, const mjData* d, mjvCamera* cam, mjvScen
   case mjCAMERA_TRACKING:
     ipd = m->vis.global.ipd;
     orthographic = cam->orthographic;
+    projection = orthographic ? mjPROJ_ORTHOGRAPHIC : mjPROJ_PERSPECTIVE;
     break;
   case mjCAMERA_FIXED: {
     // fixedcamid range already validated by mjv_cameraFrustum
     int cid = cam->fixedcamid;
     ipd = m->cam_ipd[cid];
-    orthographic = m->cam_projection[cid] == mjPROJ_ORTHOGRAPHIC;
+    projection = m->cam_projection[cid];
+    orthographic = projection == mjPROJ_ORTHOGRAPHIC;
+    distortion = m->cam_distortion + mjNDISTCOEF*cid;
     break;
   }
 
@@ -3406,8 +3512,12 @@ void mjv_updateCamera(const mjModel* m, const mjData* d, mjvCamera* cam, mjvScen
       scn->camera[view].up[i] = (float)up[i];
     }
 
-    // set orthographic
+    // set orthographic, projection, and lens distortion
     scn->camera[view].orthographic = orthographic;
+    scn->camera[view].projection = projection;
+    for (int i=0; i < mjNDISTCOEF; i++) {
+      scn->camera[view].distortion[i] = distortion ? distortion[i] : 0;
+    }
 
     // set symmetric frustum using intrinsic camera matrix
     scn->camera[view].frustum_top = zver[0];
@@ -4162,9 +4272,19 @@ static inline mjtNum cosh_sinh(mjtNum x, mjtNum* sinh) {
 }
 
 
-// returns intercept of the catenary equation
+// returns intercept of the catenary equation, or 0 if degenerate (nearly straight)
 static inline mjtNum catenary_intercept(mjtNum v, mjtNum h, mjtNum length) {
-  return 1/mju_sqrt(mju_sqrt(length*length - v*v)/h - 1);
+  mjtNum disc = length*length - v*v;
+  if (!(disc > 0)) {
+    return 0;
+  }
+  mjtNum arg = mju_sqrt(disc)/h - 1;
+#ifdef mjUSESINGLE
+  const mjtNum min_arg = 1e-4;
+#else
+  const mjtNum min_arg = 1e-9;
+#endif
+  return arg > min_arg ? 1/mju_sqrt(arg) : 0;
 }
 
 
@@ -4188,6 +4308,9 @@ static const mjtNum tolerance = 1e-9;
 //   https://math.stackexchange.com/a/1002996
 static inline mjtNum solve_catenary(mjtNum v, mjtNum h, mjtNum length) {
   mjtNum intercept = catenary_intercept(v, h, length);
+  if (!(intercept > 0)) {
+    return 0;
+  }
 
   // initial guess using linear approximation to catenary_residual
   mjtNum b = intercept / mju_sqrt(24);
@@ -4226,10 +4349,14 @@ static inline mjtNum solve_catenary(mjtNum v, mjtNum h, mjtNum length) {
 // points along catenary of given length between x0 and x1, returns number of points
 int mjv_catenary(const mjtNum x0[3], const mjtNum x1[3], const mjtNum gravity[3], mjtNum length,
                  mjtNum* catenary, int ncatenary) {
+  if (!catenary || ncatenary < 2) {
+    return 0;
+  }
+
   mjtNum dist = mju_dist3(x0, x1);
 
-  // tendon is stretched longer than length: draw straight line
-  if (dist > length) {
+  // tendon is stretched to or beyond length: draw straight line
+  if (dist >= length) {
     // copy start and end points
     mju_copy3(catenary+0, x0);
     mju_copy3(catenary+3, x1);
@@ -4267,6 +4394,10 @@ int mjv_catenary(const mjtNum x0[3], const mjtNum x1[3], const mjtNum gravity[3]
 
     // near vertical tendon, use hanging bead approximation: 3 points
     if (length > 100*h) {
+      if (ncatenary < 3) {
+        return 0;
+      }
+
       // solve for location of bead hanging on tendon
       mjtNum d_up = -0.5*(mju_sqrt(length*length - h*h) - v);  // down from x0
       mjtNum d_across = h*d_up / (2*d_up - v);                 // across from x0
@@ -4289,6 +4420,13 @@ int mjv_catenary(const mjtNum x0[3], const mjtNum x1[3], const mjtNum gravity[3]
     else {
       // b*h: scaled catenary flatness
       mjtNum bh = solve_catenary(v, h, length) * h;
+
+      // degenerate (nearly straight): draw straight line
+      if (!(bh > 0)) {
+        mju_copy3(catenary+0, x0);
+        mju_copy3(catenary+3, x1);
+        return 2;
+      }
 
       // horizontal and vertical offsets
       mjtNum h_offset = -0.5 * (mju_log((length+v) / (length-v)) * bh - h);

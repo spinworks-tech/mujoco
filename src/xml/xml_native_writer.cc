@@ -35,7 +35,6 @@
 #include "engine/engine_io.h"
 #include "engine/engine_plugin.h"
 #include "engine/engine_support.h"
-#include "engine/engine_util_errmem.h"
 #include "engine/engine_util_misc.h"
 #include "user/user_api.h"
 #include "user/user_model.h"
@@ -687,10 +686,12 @@ void mjXWriter::OneMesh(XMLElement* elem, const mjCMesh* mesh, mjCDef* def) {
     WriteAttrTxt(elem, "name", mesh->name);
     if (mesh->classname != "main") { WriteAttrTxt(elem, "class", mesh->classname); }
     WriteAttrTxt(elem, "vertex", Numbers(vert));
-    if (mesh->ntexcoord() == mesh->nvert() && mesh->FaceTexcoord() == mesh->Face()) {
-      WriteAttrTxt(elem, "texcoord", Numbers(mesh->Texcoord()));
-    }
+    if (!mesh->Texcoord().empty()) { WriteAttrTxt(elem, "texcoord", Numbers(mesh->Texcoord())); }
     WriteAttrTxt(elem, "face", Numbers(mesh->Face()));
+    if (!mesh->FaceTexcoord().empty() &&
+        (mesh->ntexcoord() != mesh->nvert() || mesh->FaceTexcoord() != mesh->Face())) {
+      WriteAttrTxt(elem, "facetexcoord", Numbers(mesh->FaceTexcoord()));
+    }
   }
 
   // regular
@@ -724,6 +725,12 @@ void mjXWriter::OneMesh(XMLElement* elem, const mjCMesh* mesh, mjCDef* def) {
     if (!mesh->UserFace().empty()) {
       text = Numbers(mesh->UserFace());
       WriteAttrTxt(elem, "face", text);
+    }
+
+    // write face texcoord data
+    if (!mesh->UserFaceTexcoord().empty()) {
+      text = Numbers(mesh->UserFaceTexcoord());
+      WriteAttrTxt(elem, "facetexcoord", text);
     }
   }
 
@@ -2904,9 +2911,14 @@ void mjXWriter::Tendon(XMLElement* root) {
 
         case mjWRAP_SPHERE:
         case mjWRAP_CYLINDER:
+        case mjWRAP_SPOOL:
           wrapelem = InsertEnd(elem, "geom");
           WriteAttrTxt(wrapelem, "geom", authored_ ? wrap->name : wrap->obj->name);
           if (!wrap->sidesite.empty()) { WriteAttrTxt(wrapelem, "sidesite", wrap->sidesite); }
+          // turns exactly: rounding a large value can change the path by a turn
+          if (mjuu_defined(wrap->spec.turns)) {
+            WriteAttrTxt(wrapelem, "turns", mujoco::ShortestNumber(wrap->spec.turns));
+          }
           break;
 
         case mjWRAP_PULLEY:
@@ -3186,20 +3198,22 @@ void mjXWriter::Sensor(XMLElement* root) {
         if (sensor->intprm[0]) { WriteAttrTxt(elem, "enclosed", "true"); }
         break;
       case mjSENS_GEOMDIST:
-        elem = InsertEnd(section, "distance");
-        WriteAttrTxt(elem, sensor->objtype == mjOBJ_BODY ? "body1" : "geom1", base->get_objname());
-        WriteAttrTxt(elem, sensor->reftype == mjOBJ_BODY ? "body2" : "geom2", base->get_refname());
-        break;
       case mjSENS_GEOMNORMAL:
-        elem = InsertEnd(section, "normal");
-        WriteAttrTxt(elem, sensor->objtype == mjOBJ_BODY ? "body1" : "geom1", base->get_objname());
-        WriteAttrTxt(elem, sensor->reftype == mjOBJ_BODY ? "body2" : "geom2", base->get_refname());
+      case mjSENS_GEOMFROMTO: {
+        const char* tag   = sensor->type == mjSENS_GEOMDIST
+                                ? "distance"
+                                : (sensor->type == mjSENS_GEOMNORMAL ? "normal" : "fromto");
+        const char* attr1 = sensor->objtype == mjOBJ_BODY
+                                ? "body1"
+                                : (sensor->objtype == mjOBJ_SITE ? "site1" : "geom1");
+        const char* attr2 = sensor->reftype == mjOBJ_BODY
+                                ? "body2"
+                                : (sensor->reftype == mjOBJ_SITE ? "site2" : "geom2");
+        elem              = InsertEnd(section, tag);
+        WriteAttrTxt(elem, attr1, base->get_objname());
+        WriteAttrTxt(elem, attr2, base->get_refname());
         break;
-      case mjSENS_GEOMFROMTO:
-        elem = InsertEnd(section, "fromto");
-        WriteAttrTxt(elem, sensor->objtype == mjOBJ_BODY ? "body1" : "geom1", base->get_objname());
-        WriteAttrTxt(elem, sensor->reftype == mjOBJ_BODY ? "body2" : "geom2", base->get_refname());
-        break;
+      }
       case mjSENS_CONTACT: {
         elem = InsertEnd(section, "contact");
         if (sensor->objtype == mjOBJ_BODY) {

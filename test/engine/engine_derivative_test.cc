@@ -22,6 +22,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -5336,6 +5337,322 @@ TEST_F(DerivativeTest, EffMetricPositiveSemidefinite) {
     }
     EXPECT_EQ(mju_cholFactor(S.data(), nv, 0.5 * eps), nv);
   }
+}
+
+// Verify single-pass simple assembly (efm_K via mjd_flexStiff_assembleGenArena)
+// matches two-pass mjd_flexStiff_assemble bit-for-bit and reproduces the
+// matrix-free operators when participating bodies have mixed identity and
+// rotated frames (all_eye == 0, mixed slot_eye).
+TEST_F(DerivativeTest, FlexStiffAssembleSimpleRotatedAndSinglePass) {
+  static constexpr char kXml[] = R"(
+  <mujoco>
+    <option integrator="discrete" timestep="0.002" solver="CG"/>
+    <worldbody>
+      <flexcomp name="cloth_eye" type="grid" count="3 3 1" spacing="0.1 0.1 1"
+                radius="0.005" dim="2" mass="0.1" pos="-0.4 0 0.5">
+        <contact selfcollide="none" contype="0" conaffinity="0"/>
+        <elasticity young="5e3" poisson="0.3" thickness="0.01" damping="0.02"
+                    elastic2d="both"/>
+      </flexcomp>
+      <body name="rot_frame" pos="0.4 0 0.5" euler="25 -40 15">
+        <flexcomp name="cloth_rot" type="grid" count="3 3 1" spacing="0.1 0.1 1"
+                  radius="0.005" dim="2" mass="0.1">
+          <contact selfcollide="none" contype="0" conaffinity="0"/>
+          <elasticity young="4e3" poisson="0.25" thickness="0.01" damping="0.01"
+                      elastic2d="both"/>
+        </flexcomp>
+      </body>
+      <body name="rod_frame" pos="0 0.4 0.5" euler="-30 20 50">
+        <flexcomp name="rod_rot" type="grid" count="5 1 1" spacing="0.1 0.1 0.1"
+                  radius="0.005" dim="1" mass="0.1">
+          <contact selfcollide="none" contype="0" conaffinity="0"/>
+          <elasticity young="1e4" poisson="0.3" damping="0.01"/>
+        </flexcomp>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  char error[1024] = {0};
+  MjModelPtr model = LoadModelFromString(kXml, error, sizeof(error));
+  ASSERT_THAT(model, NotNull()) << error;
+  int nv = model->nv;
+  MjDataPtr data = MakeData(model);
+  for (int i = 0; i < nv; i++) {
+    data->qpos[i] += 0.015 * (mju_Halton(i + 1, 2) - 0.5);
+  }
+  mj_forward(model.get(), data.get());
+  ASSERT_GT(data->nefmK, 0);
+  ASSERT_EQ(data->efm_active, 1);
+
+  mjtNum h = model->opt.timestep;
+  mjtNum s1 = h * h, s2 = h;
+  std::vector<int> rownnz(nv), rowadr(nv);
+  int nnz = mjd_flexStiff_assemble(model.get(), data.get(), rownnz.data(),
+                                   rowadr.data(), nullptr, nullptr, s1, s2,
+                                   /*flg_bend=*/1, /*flg_stretch=*/1, nullptr);
+  ASSERT_EQ(nnz, data->nefmK);
+  std::vector<int> colind(nnz);
+  std::vector<mjtNum> val(nnz);
+  mjd_flexStiff_assemble(model.get(), data.get(), rownnz.data(), rowadr.data(),
+                         colind.data(), val.data(), s1, s2, /*flg_bend=*/1,
+                         /*flg_stretch=*/1, nullptr);
+
+  for (int i = 0; i < nv; i++) {
+    EXPECT_EQ(data->efm_K_rownnz[i], rownnz[i]) << "row " << i;
+    EXPECT_EQ(data->efm_K_rowadr[i], rowadr[i]) << "row " << i;
+  }
+  for (int k = 0; k < nnz; k++) {
+    EXPECT_EQ(data->efm_K_colind[k], colind[k]) << "col " << k;
+    EXPECT_EQ(data->efm_K_val[k], val[k]) << "val " << k;
+  }
+
+  // CSR product must match matrix-free operators on rotated + identity frames.
+  std::vector<mjtNum> vec(nv), res_op(nv, 0), res_csr(nv, 0);
+  for (int i = 0; i < nv; i++) {
+    vec[i] = mju_Halton(i + 1, 3) - 0.5;
+  }
+  mjd_flexBend_mul(model.get(), data.get(), res_op.data(), vec.data(), s1, s2);
+  mjd_flexStretch_mul(model.get(), data.get(), res_op.data(), vec.data(), s1,
+                      s2);
+  mjtNum norm = 0;
+  for (int i = 0; i < nv; i++) {
+    mjtNum sum = 0;
+    for (int k = 0; k < rownnz[i]; k++) {
+      sum += val[rowadr[i] + k] * vec[colind[rowadr[i] + k]];
+    }
+    res_csr[i] = sum;
+    norm = mju_max(norm, mju_abs(res_op[i]));
+  }
+  ASSERT_GT(norm, 0);
+  mjtNum tol = MjTol(1e-11, 1e-4) * norm;
+  for (int i = 0; i < nv; i++) {
+    EXPECT_NEAR(res_csr[i], res_op[i], tol) << "dof " << i;
+  }
+}
+
+// Verify mjd_flexInterp_cacheKrot, mjd_flexInterp_mul (fast path with rotated
+// node frames and fixed/pinned nodes), and flexStiff_assembleSimple /
+// flexStiff_assembleGeneral (articulated trilinear flex) agree closely.
+TEST_F(DerivativeTest, FlexInterpKrotAndGeneralAssembleParity) {
+  // Part 1: rotated trilinear grid with pinned nodes (dofnum == 0, !all_eye).
+  static constexpr char kSimpleXml[] = R"(
+  <mujoco>
+    <option timestep="0.005" integrator="discrete" solver="CG"/>
+    <worldbody>
+      <flexcomp name="rot_grid" type="grid" count="2 2 2"
+                spacing="0.1 0.1 0.1" euler="90 30 0" dim="3"
+                dof="trilinear" mass="1">
+        <pin id="0 1"/>
+        <elasticity young="1e3" poisson="0.2" damping="0.02"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr m_fast = LoadModelFromString(kSimpleXml, error, sizeof(error));
+  ASSERT_THAT(m_fast.get(), NotNull()) << error;
+  MjModelPtr m_gen = LoadModelFromString(kSimpleXml, error, sizeof(error));
+  ASSERT_THAT(m_gen.get(), NotNull()) << error;
+  for (int b = 1; b < m_gen->nbody; b++) {
+    m_gen->body_simple[b] = 0;
+  }
+  ASSERT_EQ(mjd_flexInterpAssemblable(m_fast.get()), 1);
+
+  int nv = m_fast->nv;
+  MjDataPtr d_fast = MakeData(m_fast);
+  MjDataPtr d_gen = MakeData(m_gen);
+  for (int i = 0; i < m_fast->nq; i++) {
+    mjtNum delta = 0.015 * (mju_Halton(i + 1, 2) - 0.5);
+    d_fast->qpos[i] += delta;
+    d_gen->qpos[i] += delta;
+  }
+  mj_forward(m_fast.get(), d_fast.get());
+  mj_forward(m_gen.get(), d_gen.get());
+
+  std::vector<mjtNum> krot(m_fast->nflexstiffness, 0);
+  mjd_flexInterp_cacheKrot(m_fast.get(), d_fast.get(), krot.data());
+
+  mjtNum h = m_fast->opt.timestep;
+  mjtNum s1 = h * h, s2 = h;
+  std::vector<mjtNum> vec(nv), res_cached(nv, 0), res_uncached(nv, 0),
+      res_gen(nv, 0), res_csr(nv, 0);
+  for (int i = 0; i < nv; i++) {
+    vec[i] = mju_Halton(i + 1, 3) - 0.5;
+  }
+  mjd_flexInterp_mul(m_fast.get(), d_fast.get(), res_cached.data(), vec.data(),
+                     -s1, -s2, krot.data());
+  mjd_flexInterp_mul(m_fast.get(), d_fast.get(), res_uncached.data(),
+                     vec.data(), -s1, -s2, nullptr);
+  mjd_flexInterp_mul(m_gen.get(), d_gen.get(), res_gen.data(), vec.data(), -s1,
+                     -s2, krot.data());
+
+  std::vector<int> rownnz(nv), rowadr(nv);
+  int nnz = mjd_flexStiff_assemble(m_fast.get(), d_fast.get(), rownnz.data(),
+                                   rowadr.data(), nullptr, nullptr, s1, s2, 1,
+                                   1, krot.data());
+  ASSERT_GT(nnz, 0);
+  std::vector<int> colind(nnz);
+  std::vector<mjtNum> val(nnz);
+  mjd_flexStiff_assemble(m_fast.get(), d_fast.get(), rownnz.data(),
+                         rowadr.data(), colind.data(), val.data(), s1, s2, 1, 1,
+                         krot.data());
+  for (int r = 0; r < nv; r++) {
+    mjtNum sum = 0;
+    for (int k = 0; k < rownnz[r]; k++) {
+      sum += val[rowadr[r] + k] * vec[colind[rowadr[r] + k]];
+    }
+    res_csr[r] = sum;
+  }
+
+  mjtNum scale = mju_norm(res_gen.data(), nv) / mju_sqrt((mjtNum)nv) + 1;
+  EXPECT_THAT(res_cached,
+              Pointwise(MjNear(1e-12 * scale, 1e-4 * scale), res_uncached));
+  EXPECT_THAT(res_cached,
+              Pointwise(MjNear(1e-12 * scale, 1e-4 * scale), res_gen));
+  EXPECT_THAT(res_csr, Pointwise(MjNear(1e-12 * scale, 1e-4 * scale), res_gen));
+
+  // Part 2: articulated trilinear flex with non-contiguous CSR rows
+  // (free body interleaved between two articulated fingers).
+  static constexpr char kArtXml[] = R"(
+  <mujoco>
+    <option timestep="0.005" integrator="discrete" solver="Newton"/>
+    <worldbody>
+      <body name="base" pos="0 0 0.5">
+        <joint type="hinge" axis="0 1 0"/>
+        <geom type="box" size="0.05 0.05 0.05" mass="1"/>
+        <body name="finger1" pos="0.1 0 0">
+          <joint type="slide" axis="1 0 0"/>
+          <geom type="box" size="0.02 0.02 0.02" mass="0.5"/>
+          <flexcomp name="f1" type="grid" count="2 2 2" spacing="0.08 0.08 0.08"
+                    euler="0 45 0" dim="3" dof="trilinear" mass="0.5">
+            <pin id="0 1 2 3"/>
+            <elasticity young="1e3" poisson="0.2" damping="0.05"/>
+          </flexcomp>
+        </body>
+        <body name="mid_rigid" pos="0 0.2 0">
+          <joint type="slide" axis="0 0 1"/>
+          <geom type="sphere" size="0.02" mass="0.2"/>
+        </body>
+        <body name="finger2" pos="-0.1 0 0">
+          <joint type="slide" axis="-1 0 0"/>
+          <geom type="box" size="0.02 0.02 0.02" mass="0.5"/>
+          <flexcomp name="f2" type="grid" count="2 2 2" spacing="0.08 0.08 0.08"
+                    euler="0 -45 0" dim="3" dof="trilinear" mass="0.5">
+            <pin id="4 5 6 7"/>
+            <elasticity young="1e3" poisson="0.2" damping="0.05"/>
+          </flexcomp>
+        </body>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  MjModelPtr m_art = LoadModelFromString(kArtXml, error, sizeof(error));
+  ASSERT_THAT(m_art.get(), NotNull()) << error;
+  ASSERT_EQ(mjd_flexInterpAssemblable(m_art.get()), 0);
+  int nva = m_art->nv;
+  MjDataPtr d_art = MakeData(m_art);
+  for (int i = 0; i < m_art->nq; i++) {
+    d_art->qpos[i] += 0.02 * (mju_Halton(i + 1, 2) - 0.5);
+  }
+  mj_forward(m_art.get(), d_art.get());
+  ASSERT_GT(d_art->nefmK, 0);
+
+  std::vector<mjtNum> krot_a(m_art->nflexstiffness, 0);
+  mjd_flexInterp_cacheKrot(m_art.get(), d_art.get(), krot_a.data());
+  std::vector<mjtNum> vec_a(nva), res_op_a(nva, 0), res_csr_a(nva, 0);
+  for (int i = 0; i < nva; i++) {
+    vec_a[i] = mju_Halton(i + 1, 5) - 0.5;
+  }
+  mjd_flexInterp_mul(m_art.get(), d_art.get(), res_op_a.data(), vec_a.data(),
+                     -s1, -s2, krot_a.data());
+  for (int r = 0; r < nva; r++) {
+    mjtNum sum = 0;
+    for (int k = 0; k < d_art->efm_K_rownnz[r]; k++) {
+      int adr = d_art->efm_K_rowadr[r] + k;
+      sum += d_art->efm_K_val[adr] * vec_a[d_art->efm_K_colind[adr]];
+    }
+    res_csr_a[r] = sum;
+  }
+  mjtNum scale_a = mju_norm(res_op_a.data(), nva) / mju_sqrt((mjtNum)nva) + 1;
+  EXPECT_THAT(res_csr_a,
+              Pointwise(MjNear(1e-12 * scale_a, 1e-4 * scale_a), res_op_a));
+
+  // Part 3: unrotated body_simple == 2 nodes (d->xmat == I_3) with permuted
+  // and negated slide axes (Z, -Y, -X); verify simple CSR assembly matches
+  // mjd_flexInterp_mul and general path.
+  static constexpr char kPermXml[] = R"(
+  <mujoco>
+    <option timestep="0.005" integrator="discrete" solver="CG"/>
+    <worldbody>
+      <flexcomp name="perm_grid" type="grid" count="2 2 2"
+                spacing="0.1 0.1 0.1" dim="3" dof="trilinear" mass="1">
+        <pin id="0"/>
+        <elasticity young="1e3" poisson="0.2" damping="0.02"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+  MjModelPtr m_pfast = LoadModelFromString(kPermXml, error, sizeof(error));
+  ASSERT_THAT(m_pfast.get(), NotNull()) << error;
+  MjModelPtr m_pgen = LoadModelFromString(kPermXml, error, sizeof(error));
+  ASSERT_THAT(m_pgen.get(), NotNull()) << error;
+  const mjtNum perm_axes[9] = {0, 0, 1, 0, -1, 0, -1, 0, 0};
+  for (int b = 1; b < m_pfast->nbody; b++) {
+    if (m_pfast->body_dofnum[b] == 3) {
+      ASSERT_EQ(m_pfast->body_simple[b], 2);
+      int jadr = m_pfast->body_jntadr[b];
+      mju_copy(m_pfast->jnt_axis + 3 * jadr, perm_axes, 9);
+      mju_copy(m_pgen->jnt_axis + 3 * jadr, perm_axes, 9);
+    }
+    m_pgen->body_simple[b] = 0;
+  }
+  ASSERT_EQ(mjd_flexInterpAssemblable(m_pfast.get()), 1);
+
+  int nvp = m_pfast->nv;
+  MjDataPtr d_pfast = MakeData(m_pfast);
+  MjDataPtr d_pgen = MakeData(m_pgen);
+  for (int i = 0; i < m_pfast->nq; i++) {
+    mjtNum delta = static_cast<mjtNum>(0.015) * (mju_Halton(i + 1, 2) - 0.5);
+    d_pfast->qpos[i] += delta;
+    d_pgen->qpos[i] += delta;
+  }
+  mj_forward(m_pfast.get(), d_pfast.get());
+  mj_forward(m_pgen.get(), d_pgen.get());
+
+  std::vector<mjtNum> krot_p(m_pfast->nflexstiffness, 0);
+  mjd_flexInterp_cacheKrot(m_pfast.get(), d_pfast.get(), krot_p.data());
+  std::vector<mjtNum> vec_p(nvp), res_pfast(nvp, 0), res_pgen(nvp, 0),
+      res_pcsr(nvp, 0);
+  for (int i = 0; i < nvp; i++) {
+    vec_p[i] = mju_Halton(i + 1, 3) - 0.5;
+  }
+  mjd_flexInterp_mul(m_pfast.get(), d_pfast.get(), res_pfast.data(),
+                     vec_p.data(), -s1, -s2, krot_p.data());
+  mjd_flexInterp_mul(m_pgen.get(), d_pgen.get(), res_pgen.data(), vec_p.data(),
+                     -s1, -s2, krot_p.data());
+
+  std::vector<int> p_rownnz(nvp), p_rowadr(nvp);
+  int p_nnz = mjd_flexStiff_assemble(m_pfast.get(), d_pfast.get(),
+                                     p_rownnz.data(), p_rowadr.data(), nullptr,
+                                     nullptr, s1, s2, 1, 1, krot_p.data());
+  ASSERT_GT(p_nnz, 0);
+  std::vector<int> p_colind(p_nnz);
+  std::vector<mjtNum> p_val(p_nnz);
+  mjd_flexStiff_assemble(m_pfast.get(), d_pfast.get(), p_rownnz.data(),
+                         p_rowadr.data(), p_colind.data(), p_val.data(), s1, s2,
+                         1, 1, krot_p.data());
+  for (int r = 0; r < nvp; r++) {
+    mjtNum sum = 0;
+    for (int k = 0; k < p_rownnz[r]; k++) {
+      sum += p_val[p_rowadr[r] + k] * vec_p[p_colind[p_rowadr[r] + k]];
+    }
+    res_pcsr[r] = sum;
+  }
+  mjtNum scale_p = mju_norm(res_pgen.data(), nvp) / mju_sqrt((mjtNum)nvp) + 1;
+  EXPECT_THAT(res_pfast,
+              Pointwise(MjNear(1e-12 * scale_p, 1e-4 * scale_p), res_pgen));
+  EXPECT_THAT(res_pcsr,
+              Pointwise(MjNear(1e-12 * scale_p, 1e-4 * scale_p), res_pgen));
 }
 
 }  // namespace

@@ -23,9 +23,13 @@ from mujoco.mjx.third_party.mujoco_warp._src import passive
 from mujoco.mjx.third_party.mujoco_warp._src import smooth
 from mujoco.mjx.third_party.mujoco_warp._src import support
 from mujoco.mjx.third_party.mujoco_warp._src import util_misc
+from mujoco.mjx.third_party.mujoco_warp._src.passive import CON_MATVEC_THREADS_PER_GROUP
+from mujoco.mjx.third_party.mujoco_warp._src.passive import EfmCon
 from mujoco.mjx.third_party.mujoco_warp._src.passive import _rod_hinge
 from mujoco.mjx.third_party.mujoco_warp._src.passive import _rod_pad44
+from mujoco.mjx.third_party.mujoco_warp._src.passive import build_efm_con
 from mujoco.mjx.third_party.mujoco_warp._src.passive import build_efm_contact
+from mujoco.mjx.third_party.mujoco_warp._src.passive import con_group_slots
 from mujoco.mjx.third_party.mujoco_warp._src.passive import ellipsoid_max_moment
 from mujoco.mjx.third_party.mujoco_warp._src.passive import geom_semiaxes
 from mujoco.mjx.third_party.mujoco_warp._src.passive import rod_stencil
@@ -46,6 +50,7 @@ from mujoco.mjx.third_party.mujoco_warp._src.types import IntegratorType
 from mujoco.mjx.third_party.mujoco_warp._src.types import JointType
 from mujoco.mjx.third_party.mujoco_warp._src.types import Model
 from mujoco.mjx.third_party.mujoco_warp._src.types import OverflowType
+from mujoco.mjx.third_party.mujoco_warp._src.types import TendonType
 from mujoco.mjx.third_party.mujoco_warp._src.types import TrnType
 from mujoco.mjx.third_party.mujoco_warp._src.types import mat43
 from mujoco.mjx.third_party.mujoco_warp._src.types import vec6
@@ -681,80 +686,129 @@ def _qderiv_actuator_passive(enable_sleep: bool = False):
   return kernel
 
 
-# TODO(team): improve performance with tile operations?
 @cache_kernel
-def _qderiv_tendon_damping(enable_sleep: bool = False):
-  @wp.kernel(module="unique", enable_backward=False)
+def _qderiv_tendon_damping(nM: int, enable_sleep: bool = False, deterministic: bool = False):
+  module_options = {"enable_backward": False}
+  if deterministic:
+    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+    module_options["deterministic_max_records"] = nM
+
+  @wp.kernel(module="unique", module_options=module_options)
   def kernel(
     # Model:
-    ntendon: int,
     opt_timestep: wp.array[float],
+    opt_disableflags: int,
     dof_treeid: wp.array[int],
+    tendon_type: wp.array[int],
     tendon_actuatorid: wp.array[int],
+    tendon_plasticadr: wp.array[int],
     ten_J_rownnz: wp.array[int],
     ten_J_rowadr: wp.array[int],
     ten_J_colind: wp.array[int],
+    tendon_stiffness: wp.array2d[float],
+    tendon_stiffnesspoly: wp.array2d[wp.vec2],
     tendon_damping: wp.array2d[float],
     tendon_dampingpoly: wp.array2d[wp.vec2],
+    tendon_lengthspring: wp.array2d[wp.vec2],
     actuator_trntype: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
     actuator_damping: wp.array2d[float],
     actuator_dampingpoly: wp.array2d[wp.vec2],
     actuator_gear: wp.array2d[wp.spatial_vector],
-    M_colind: wp.array[int],
-    M_hinit_i: wp.array[int],
+    M_elemid: wp.array2d[int],
     # Data in:
+    plastic_in: wp.array2d[float],
     ten_J_in: wp.array2d[float],
+    ten_length_in: wp.array2d[float],
     tree_awake_in: wp.array2d[int],
     ten_velocity_in: wp.array2d[float],
     # Out:
     qDeriv_out: wp.array2d[float],
   ):
-    worldid, madr = wp.tid()
-    dofiid = M_hinit_i[madr]
-    if wp.static(enable_sleep):
-      treeid = dof_treeid[dofiid]
-      if treeid >= 0 and tree_awake_in[worldid, treeid] == 0:
-        return
-    dofjid = M_colind[madr]
+    worldid, tenid = wp.tid()
 
-    qderiv = float(0.0)
-    for tenid in range(ntendon):
-      damping, dpoly = util_misc.tendon_damping_total(
-        tendon_actuatorid,
-        tendon_damping,
-        tendon_dampingpoly,
-        actuator_trntype,
-        actuator_trnid,
-        actuator_damping,
-        actuator_dampingpoly,
-        actuator_gear,
-        worldid,
-        tenid,
+    damping, dpoly = util_misc.tendon_damping_total(
+      tendon_actuatorid,
+      tendon_damping,
+      tendon_dampingpoly,
+      actuator_trntype,
+      actuator_trnid,
+      actuator_damping,
+      actuator_dampingpoly,
+      actuator_gear,
+      worldid,
+      tenid,
+    )
+    if damping == 0.0 and dpoly[0] == 0.0 and dpoly[1] == 0.0:
+      return
+
+    v = ten_velocity_in[worldid, tenid]
+
+    # spring range, needed only to detect a cable
+    ttype = tendon_type[tenid]
+    lower = float(0.0)
+    upper = float(0.0)
+    if ttype == TendonType.SPATIAL:
+      padr = tendon_plasticadr[tenid]
+      if padr >= 0:
+        lower = plastic_in[worldid, padr + 0]
+        upper = plastic_in[worldid, padr + 1]
+      else:
+        lengthspring = tendon_lengthspring[worldid % tendon_lengthspring.shape[0], tenid]
+        lower = lengthspring[0]
+        upper = lengthspring[1]
+
+    dfdv = float(0.0)
+    if lower == 0.0 and upper > 0.0:
+      # cable: derivative of the pull-only tension
+      dsbl_spring = bool(opt_disableflags & DisableBit.SPRING)
+      stiffness = tendon_stiffness[worldid % tendon_stiffness.shape[0], tenid]
+      spoly = tendon_stiffnesspoly[worldid % tendon_stiffnesspoly.shape[0], tenid]
+      is_cable, _, _, _, _, dTdv = util_misc.tendon_cable(
+        ttype,
+        lower,
+        upper,
+        ten_length_in[worldid, tenid],
+        v,
+        stiffness,
+        spoly,
+        damping,
+        dpoly,
+        dsbl_spring,
+        False,
       )
-      if damping == 0.0 and dpoly[0] == 0.0 and dpoly[1] == 0.0:
+      dfdv = dTdv
+    else:
+      dfdv = util_misc._poly_force_deriv(damping, dpoly, v, 1)
+
+    scale = opt_timestep[worldid % opt_timestep.shape[0]] * dfdv
+    if scale == 0.0:
+      return
+
+    # scatter h * b * J' * J into lower-triangular M-structure qDeriv
+    rownnz = ten_J_rownnz[tenid]
+    rowadr = ten_J_rowadr[tenid]
+    for i in range(rownnz):
+      sparseid_i = rowadr + i
+      Ji = ten_J_in[worldid, sparseid_i]
+      if Ji == 0.0:
         continue
+      dofi = ten_J_colind[sparseid_i]
+      if wp.static(enable_sleep):
+        treeid = dof_treeid[dofi]
+        if treeid >= 0 and tree_awake_in[worldid, treeid] == 0:
+          continue
+      scale_Ji = scale * Ji
 
-      rownnz = ten_J_rownnz[tenid]
-      rowadr = ten_J_rowadr[tenid]
-      Ji = float(0.0)
-      Jj = float(0.0)
-      for k in range(rownnz):
-        if Ji != 0.0 and Jj != 0.0:
-          break
-        sparseid = rowadr + k
-        colind = ten_J_colind[sparseid]
-        if colind == dofiid:
-          Ji = ten_J_in[worldid, sparseid]
-        if colind == dofjid:
-          Jj = ten_J_in[worldid, sparseid]
-
-      v = ten_velocity_in[worldid, tenid]
-      qderiv -= Ji * Jj * util_misc._poly_force_deriv(damping, dpoly, v, 1)
-
-    qderiv *= opt_timestep[worldid % opt_timestep.shape[0]]
-
-    qDeriv_out[worldid, madr] -= qderiv
+      for j in range(i + 1):
+        sparseid_j = rowadr + j
+        Jj = ten_J_in[worldid, sparseid_j]
+        if Jj == 0.0:
+          continue
+        dofj = ten_J_colind[sparseid_j]
+        elemid = M_elemid[dofi, dofj]
+        if elemid >= 0:
+          wp.atomic_add(qDeriv_out[worldid], elemid, scale_Ji * Jj)
 
   return kernel
 
@@ -1091,6 +1145,27 @@ def _drag_dissipative(deriv: wp.mat33) -> wp.mat33:
   shapes; the discrete metric keeps its dissipative part.
   """
   sym = 0.5 * (deriv + wp.transpose(deriv))
+
+  # fast path: LDL^T on (-sym - tol*I); strict positivity means sym is already NSD
+  a = -sym
+  trace = wp.trace(a)
+  if trace > 0.0:
+    # safety margin for float32 rounding and Jacobi tolerance
+    tol = trace * 1.0e-4
+
+    # Sylvester criterion via 3x3 LDL^T Schur pivots b00, p1, p2 on (-sym - tol*I)
+    b00 = a[0, 0] - tol
+    if b00 > 0.0:
+      inv_b00 = 1.0 / b00
+      l10 = a[0, 1] * inv_b00
+      p1 = (a[1, 1] - tol) - l10 * a[0, 1]
+      if p1 > 0.0:
+        l20 = a[0, 2] * inv_b00
+        s21 = a[1, 2] - l20 * a[0, 1]
+        p2 = (a[2, 2] - tol) - l20 * a[0, 2] - (s21 / p1) * s21
+        if p2 > 0.0:
+          return sym
+
   eigvec, eigval = wp.eig3(sym)
   if eigval[0] <= 0.0 and eigval[1] <= 0.0 and eigval[2] <= 0.0:
     return sym
@@ -1695,6 +1770,7 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float]):
     out: M - dt * qDeriv (derivatives of smooth forces w.r.t velocities).
   """
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
 
   flags = DisableBit.ACTUATION | DisableBit.DAMPER
   if (m.opt.disableflags & flags) != flags:
@@ -1751,7 +1827,6 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float]):
         outputs=[vel],
       )
       # out (qDeriv) is in M-structure.
-      det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
       wp.launch(
         _qderiv_actuator_passive_actuation_sparse(m.nM if det_atomics else 0, det_atomics),
         dim=(d.nworld, m.nactuator),
@@ -1797,29 +1872,35 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float]):
     else:
       wp.copy(out, d.M)
 
-  if m.ntendon and not (m.opt.disableflags & DisableBit.DAMPER):
+  if not (m.opt.disableflags & DisableBit.DAMPER):
     # flex_edgedamping is omitted: tree-only M sparsity drops inter-tree flexcomp blocks
     wp.launch(
-      _qderiv_tendon_damping(enable_sleep),
-      dim=(d.nworld, m.nC),
+      _qderiv_tendon_damping(m.nM if det_atomics else 0, enable_sleep, det_atomics),
+      dim=(d.nworld, m.ntendon),
       inputs=[
-        m.ntendon,
         m.opt.timestep,
+        m.opt.disableflags,
         m.dof_treeid,
+        m.tendon_type,
         m.tendon_actuatorid,
+        m.tendon_plasticadr,
         m.ten_J_rownnz,
         m.ten_J_rowadr,
         m.ten_J_colind,
+        m.tendon_stiffness,
+        m.tendon_stiffnesspoly,
         m.tendon_damping,
         m.tendon_dampingpoly,
+        m.tendon_lengthspring,
         m.actuator_trntype,
         m.actuator_trnid,
         m.actuator_damping,
         m.actuator_dampingpoly,
         m.actuator_gear,
-        m.M_colind,
-        m.M_hinit_i,
+        m.M_elemid,
+        d.plastic,
         d.ten_J,
+        d.ten_length,
         d.tree_awake,
         d.ten_velocity,
       ],
@@ -1827,7 +1908,7 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float]):
     )
   if m.has_fluid:
     wp.launch(
-      _qderiv_ellipsoid_fluid(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
+      _qderiv_ellipsoid_fluid(det_atomics),
       dim=(d.nworld, m.body_fluid_ellipsoid_adr.size, m.nC),
       inputs=[
         m.opt.timestep,
@@ -2332,7 +2413,12 @@ def _eff_diag_damp_shift(
 
 
 @cache_kernel
-def _eff_tendon_shift(max_ten_J_rownnz: int, deterministic: bool = False):
+def _eff_tendon_shift(
+  max_ten_J_rownnz: int,
+  dsbl_spring: bool = False,
+  dsbl_damper: bool = False,
+  deterministic: bool = False,
+):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -2342,7 +2428,7 @@ def _eff_tendon_shift(max_ten_J_rownnz: int, deterministic: bool = False):
   def kernel(
     # Model:
     opt_timestep: wp.array[float],
-    opt_disableflags: int,
+    tendon_type: wp.array[int],
     tendon_actuatorid: wp.array[int],
     tendon_plasticadr: wp.array[int],
     ten_J_rownnz: wp.array[int],
@@ -2370,9 +2456,12 @@ def _eff_tendon_shift(max_ten_J_rownnz: int, deterministic: bool = False):
     worldid, tenid = wp.tid()
     h = opt_timestep[worldid % opt_timestep.shape[0]]
 
-    k = float(0.0)
-    if not (opt_disableflags & DisableBit.SPRING):
-      length = ten_length_in[worldid, tenid]
+    length = ten_length_in[worldid, tenid]
+    v = ten_velocity_in[worldid, tenid]
+    ttype = tendon_type[tenid]
+    lower = float(0.0)
+    upper = float(0.0)
+    if ttype == TendonType.SPATIAL or not wp.static(dsbl_spring):
       padr = tendon_plasticadr[tenid]
       if padr >= 0:
         lower = plastic_in[worldid, padr + 0]
@@ -2381,18 +2470,16 @@ def _eff_tendon_shift(max_ten_J_rownnz: int, deterministic: bool = False):
         range_spring = tendon_lengthspring[worldid % tendon_lengthspring.shape[0], tenid]
         lower = range_spring[0]
         upper = range_spring[1]
-      x = float(0.0)
-      if length > upper:
-        x = length - upper
-      elif length < lower:
-        x = length - lower
-      if x != 0.0:
-        stiff = tendon_stiffness[worldid % tendon_stiffness.shape[0], tenid]
-        spoly = tendon_stiffnesspoly[worldid % tendon_stiffnesspoly.shape[0], tenid]
-        k = wp.max(0.0, util_misc._poly_force_deriv(stiff, spoly, x, 0))
 
-    b = float(0.0)
-    if not (opt_disableflags & DisableBit.DAMPER):
+    stiff = float(0.0)
+    spoly = wp.vec2(0.0, 0.0)
+    if not wp.static(dsbl_spring):
+      stiff = tendon_stiffness[worldid % tendon_stiffness.shape[0], tenid]
+      spoly = tendon_stiffnesspoly[worldid % tendon_stiffnesspoly.shape[0], tenid]
+
+    damping = float(0.0)
+    dpoly = wp.vec2(0.0, 0.0)
+    if not wp.static(dsbl_damper):
       damping, dpoly = util_misc.tendon_damping_total(
         tendon_actuatorid,
         tendon_damping,
@@ -2405,15 +2492,41 @@ def _eff_tendon_shift(max_ten_J_rownnz: int, deterministic: bool = False):
         worldid,
         tenid,
       )
-      v = ten_velocity_in[worldid, tenid]
-      b = wp.max(0.0, util_misc._poly_force_deriv(damping, dpoly, v, 1))
+
+    # cable: derivatives of the pull-only tension
+    is_cable, _, _, _, dTdx, dTdv = util_misc.tendon_cable(
+      ttype,
+      lower,
+      upper,
+      length,
+      v,
+      stiff,
+      spoly,
+      damping,
+      dpoly,
+      wp.static(dsbl_spring),
+      wp.static(dsbl_damper),
+    )
+    k = float(0.0)
+    b = float(0.0)
+    if is_cable:
+      k = wp.max(0.0, dTdx)
+      b = wp.max(0.0, dTdv)
+    else:
+      if not wp.static(dsbl_spring):
+        x = wp.where(length > upper, length - upper, wp.where(length < lower, length - lower, 0.0))
+        if x != 0.0:
+          k = wp.max(0.0, util_misc._poly_force_deriv(stiff, spoly, x, 0))
+
+      if not wp.static(dsbl_damper):
+        b = wp.max(0.0, util_misc._poly_force_deriv(damping, dpoly, v, 1))
 
     ts = h * h * k + h * b
     tk = h * k
     efm_ts_out[worldid, tenid] = ts
 
     if k > 0.0:
-      ckv = tk * ten_velocity_in[worldid, tenid]
+      ckv = tk * v
       rowadr = ten_J_rowadr[tenid]
       rownnz = ten_J_rownnz[tenid]
       for j in range(rownnz):
@@ -4407,6 +4520,7 @@ def _pcg_pAp_step_and_check_tiled(
   efm_rz_in: wp.array[float],
   efm_bn_in: wp.array[float],
   efm_done_in: wp.array[bool],
+  tol_floor: float,
   # Data out:
   qacc_out: wp.array2d[float],
   # Out:
@@ -4447,7 +4561,7 @@ def _pcg_pAp_step_and_check_tiled(
   rr_sum = wp.tile_reduce(wp.add, rr_tile)
   if tid == 0:
     tol_user = opt_tolerance[worldid % opt_tolerance.shape[0]]
-    tol_base = wp.max(tol_user, 1e-5)
+    tol_base = wp.max(tol_user, tol_floor)
     tol = tol_base * tol_base * efm_bn_in[worldid]
     if rr_sum[0] < tol:
       efm_done_out[worldid] = True
@@ -4531,6 +4645,7 @@ def _eff_contact_shift(max_dof: int, deterministic: bool = False):
   def kernel(
     # Model:
     opt_timestep: wp.array[float],
+    efm_con_stride: int,
     # Data in:
     qvel_in: wp.array2d[float],
     contact_worldid_in: wp.array[int],
@@ -4543,10 +4658,11 @@ def _eff_contact_shift(max_dof: int, deterministic: bool = False):
     efm_c_out: wp.array2d[float],
   ):
     cid = wp.tid()
-    nnz = efm_con_nnz_in[cid]
+    rowid = efm_con_stride * cid
+    nnz = efm_con_nnz_in[rowid]
     if nnz == 0:
       return
-    scale = efm_con_scale_in[cid]
+    scale = efm_con_scale_in[rowid]
     if scale == float(0.0):
       return
     worldid = contact_worldid_in[cid]
@@ -4554,26 +4670,82 @@ def _eff_contact_shift(max_dof: int, deterministic: bool = False):
     neg_scale_dt = -scale / timestep
     dot = float(0.0)
     for a in range(nnz):
-      dof = efm_con_dof_in[cid, a]
-      dot += efm_con_val_in[cid, a] * qvel_in[worldid, dof]
+      dof = efm_con_dof_in[rowid, a]
+      dot += efm_con_val_in[rowid, a] * qvel_in[worldid, dof]
     scaled_dot = dot * neg_scale_dt
     for a in range(nnz):
-      dof = efm_con_dof_in[cid, a]
-      wp.atomic_add(efm_c_out, worldid, dof, scaled_dot * efm_con_val_in[cid, a])
+      dof = efm_con_dof_in[rowid, a]
+      wp.atomic_add(efm_c_out, worldid, dof, scaled_dot * efm_con_val_in[rowid, a])
 
   return kernel
 
 
 @cache_kernel
-def _eff_mul_add_contact(check_skip: bool, max_dof: int, deterministic: bool = False):
+def _eff_mul_add_contact_blocks(check_skip: bool, max_records: int, deterministic: bool = False):
+  """Multiplies vector by aggregated symmetric passive-contact blocks B_g."""
+  module_options = {"enable_backward": False}
+  if deterministic:
+    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+    module_options["deterministic_max_records"] = max_records
+
+  @wp.kernel(module="unique", module_options=module_options, grid_stride=False)
+  def kernel(
+    # Model:
+    efm_con_stride: int,
+    # Data in:
+    contact_worldid_in: wp.array[int],
+    # In:
+    efm_con_dof_in: wp.array2d[int],
+    efm_con_nnz_in: wp.array[int],
+    sort_val_in: wp.array[int],
+    grp_start_in: wp.array[int],
+    grp_badr_in: wp.array[int],
+    dense_grp_ids_in: wp.array[int],
+    ndense_in: wp.array[int],
+    B_pool_in: wp.array[float],
+    slots: int,
+    vec_in: wp.array2d[float],
+    skip: wp.array[bool],
+    # Out:
+    res_out: wp.array2d[float],
+  ):
+    slot, tid = wp.tid()
+    ndense = ndense_in[0]
+    d_idx = slot
+    while d_idx < ndense:
+      g = dense_grp_ids_in[d_idx]
+      rep = sort_val_in[grp_start_in[g]]
+      worldid = contact_worldid_in[rep // efm_con_stride]
+      if not (wp.static(check_skip) and skip[worldid]):
+        L = efm_con_nnz_in[rep]
+        badr = grp_badr_in[g]
+        p = tid
+        while p < L:
+          acc = float(0.0)
+          p_off = (p * (p + 1)) // 2
+          for q in range(L):
+            idx = p_off + q if q <= p else (q * (q + 1)) // 2 + p
+            acc += B_pool_in[badr + idx] * vec_in[worldid, efm_con_dof_in[rep, q]]
+          if acc != float(0.0):
+            wp.atomic_add(res_out, worldid, efm_con_dof_in[rep, p], acc)
+          p += wp.static(CON_MATVEC_THREADS_PER_GROUP)
+      d_idx += slots
+
+  return kernel
+
+
+@cache_kernel
+def _eff_mul_add_contact(check_skip: bool, use_list: bool, max_records: int, deterministic: bool = False):
   """Multiplies vector by passive contact rank-1 metric curvature h^2*k*Jn^T*Jn."""
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
-    module_options["deterministic_max_records"] = max_dof
+    module_options["deterministic_max_records"] = max_records
 
   @wp.kernel(module="unique", module_options=module_options, grid_stride=False)
   def kernel(
+    # Model:
+    efm_con_stride: int,
     # Data in:
     contact_worldid_in: wp.array[int],
     # In:
@@ -4581,30 +4753,54 @@ def _eff_mul_add_contact(check_skip: bool, max_dof: int, deterministic: bool = F
     efm_con_val_in: wp.array2d[float],
     efm_con_scale_in: wp.array[float],
     efm_con_nnz_in: wp.array[int],
+    rank1_row_ids_in: wp.array[int],
+    nrank1_in: wp.array[int],
+    slots: int,
     vec_in: wp.array2d[float],
     skip: wp.array[bool],
     # Out:
     res_out: wp.array2d[float],
   ):
-    cid = wp.tid()
-    nnz = efm_con_nnz_in[cid]
+    if wp.static(use_list):
+      nrank1 = nrank1_in[0]
+      k = wp.tid()
+      while k < nrank1:
+        rowid = rank1_row_ids_in[k]
+        nnz = efm_con_nnz_in[rowid]
+        worldid = contact_worldid_in[rowid // efm_con_stride]
+        if nnz > 0 and not (wp.static(check_skip) and skip[worldid]):
+          scale = efm_con_scale_in[rowid]
+          if scale != float(0.0):
+            dot = float(0.0)
+            for a in range(nnz):
+              dof = efm_con_dof_in[rowid, a]
+              dot += efm_con_val_in[rowid, a] * vec_in[worldid, dof]
+            dot *= scale
+            for a in range(nnz):
+              dof = efm_con_dof_in[rowid, a]
+              wp.atomic_add(res_out, worldid, dof, dot * efm_con_val_in[rowid, a])
+        k += slots
+      return
+
+    rowid = wp.tid()
+    nnz = efm_con_nnz_in[rowid]
     if nnz == 0:
       return
-    worldid = contact_worldid_in[cid]
+    worldid = contact_worldid_in[rowid // efm_con_stride]
     if wp.static(check_skip):
       if skip[worldid]:
         return
-    scale = efm_con_scale_in[cid]
+    scale = efm_con_scale_in[rowid]
     if scale == float(0.0):
       return
     dot = float(0.0)
     for a in range(nnz):
-      dof = efm_con_dof_in[cid, a]
-      dot += efm_con_val_in[cid, a] * vec_in[worldid, dof]
+      dof = efm_con_dof_in[rowid, a]
+      dot += efm_con_val_in[rowid, a] * vec_in[worldid, dof]
     dot *= scale
     for a in range(nnz):
-      dof = efm_con_dof_in[cid, a]
-      wp.atomic_add(res_out, worldid, dof, dot * efm_con_val_in[cid, a])
+      dof = efm_con_dof_in[rowid, a]
+      wp.atomic_add(res_out, worldid, dof, dot * efm_con_val_in[rowid, a])
 
   return kernel
 
@@ -4805,7 +5001,7 @@ def eff_build(m: Model, d: Data):
 
 
 @event_scope
-def eff_shift(m: Model, d: Data):
+def eff_shift(m: Model, d: Data, efm_con: Optional[tuple] = None):
   """Refreshes velocity-stage terms and computes the smooth force shift c = -h*K*v."""
   if m.opt.integrator != IntegratorType.DISCRETE:
     return
@@ -4870,35 +5066,40 @@ def eff_shift(m: Model, d: Data):
     outputs=[d.efm_c, d.efm_diag],
   )
 
-  det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
-  wp.launch(
-    _eff_tendon_shift(m.max_ten_J_rownnz if det_atomics else 0, det_atomics),
-    dim=(d.nworld, m.ntendon),
-    inputs=[
-      m.opt.timestep,
-      m.opt.disableflags,
-      m.tendon_actuatorid,
-      m.tendon_plasticadr,
-      m.ten_J_rownnz,
-      m.ten_J_rowadr,
-      m.ten_J_colind,
-      m.tendon_stiffness,
-      m.tendon_stiffnesspoly,
-      m.tendon_damping,
-      m.tendon_dampingpoly,
-      m.tendon_lengthspring,
-      m.actuator_trntype,
-      m.actuator_trnid,
-      m.actuator_damping,
-      m.actuator_dampingpoly,
-      m.actuator_gear,
-      d.plastic,
-      d.ten_J,
-      d.ten_length,
-      d.ten_velocity,
-    ],
-    outputs=[d.efm_c, d.efm_ts],
-  )
+  dsbl_spring = bool(m.opt.disableflags & DisableBit.SPRING)
+  dsbl_damper = bool(m.opt.disableflags & DisableBit.DAMPER)
+  if dsbl_spring and dsbl_damper:
+    d.efm_ts.zero_()
+  else:
+    det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
+    wp.launch(
+      _eff_tendon_shift(m.max_ten_J_rownnz if det_atomics else 0, dsbl_spring, dsbl_damper, det_atomics),
+      dim=(d.nworld, m.ntendon),
+      inputs=[
+        m.opt.timestep,
+        m.tendon_type,
+        m.tendon_actuatorid,
+        m.tendon_plasticadr,
+        m.ten_J_rownnz,
+        m.ten_J_rowadr,
+        m.ten_J_colind,
+        m.tendon_stiffness,
+        m.tendon_stiffnesspoly,
+        m.tendon_damping,
+        m.tendon_dampingpoly,
+        m.tendon_lengthspring,
+        m.actuator_trntype,
+        m.actuator_trnid,
+        m.actuator_damping,
+        m.actuator_dampingpoly,
+        m.actuator_gear,
+        d.plastic,
+        d.ten_J,
+        d.ten_length,
+        d.ten_velocity,
+      ],
+      outputs=[d.efm_c, d.efm_ts],
+    )
 
   if not (m.opt.disableflags & DisableBit.SPRING):
     passive.flex_hessian(m, d)
@@ -4960,12 +5161,16 @@ def eff_shift(m: Model, d: Data):
     )
 
   if passive.flex_passive_contact(m):
-    efm_con_dof, efm_con_val, efm_con_scale, _, efm_con_nnz = build_efm_contact(m, d)
+    if efm_con is None:
+      efm_con_dof, efm_con_val, efm_con_scale, _, efm_con_nnz = build_efm_contact(m, d)
+    else:
+      efm_con_dof, efm_con_val, efm_con_scale, _, efm_con_nnz = efm_con[:5]
     wp.launch(
       _eff_contact_shift(m.efm_con_max_dof if det_atomics else 0, det_atomics),
       dim=d.naconmax,
       inputs=[
         m.opt.timestep,
+        m.efm_con_stride,
         d.qvel,
         d.contact.worldid,
         efm_con_dof,
@@ -5238,13 +5443,16 @@ def eff_actuation(m: Model, d: Data):
     smooth._factor_i_sparse(m, d, qH_eff, d.qHLD[:, m.qLD_block_total :], d.qHDiagInv)
 
 
-def eff_mul_m_scratch(m: Model, d: Data) -> tuple[Optional[tuple], Optional[tuple]]:
+def eff_mul_m_scratch(
+  m: Model, d: Data, efm_con: Optional[tuple] = None
+) -> tuple[Optional[tuple], Optional[tuple]]:
   """Builds the eff_mul_m efm_con and flex_scratch arguments.
 
   eff_mul_m allocates them on each call if they are not passed, which is not allowed inside
   wp.capture_while: build them before the loop instead.
   """
-  efm_con = build_efm_contact(m, d) if passive.flex_passive_contact(m) else None
+  if efm_con is None and passive.flex_passive_contact(m):
+    efm_con = build_efm_con(m, d)
   flex_scratch = passive.flex_stretch_scratch(m, d) if m.nflex and m.nflexvert else None
   return efm_con, flex_scratch
 
@@ -5341,24 +5549,79 @@ def eff_mul_m(
         outputs=[res],
       )
     if passive.flex_passive_contact(m):
-      if efm_con is None:
-        efm_con_dof, efm_con_val, efm_con_scale, _, efm_con_nnz = build_efm_contact(m, d)
+      con_data = efm_con if efm_con is not None else build_efm_con(m, d)
+      if isinstance(con_data, EfmCon) and con_data.B_pool is not None:
+        if con_data.max_dense_groups > 0:
+          base_blk = _eff_mul_add_contact_blocks(check_skip, 0, False)
+          slots_blk = con_group_slots(con_data.max_dense_groups, CON_MATVEC_THREADS_PER_GROUP, base_blk)
+          blk_rec = 0
+          if det_atomics:
+            grp_per_slot = (con_data.max_dense_groups + slots_blk - 1) // slots_blk
+            dof_per_lane = (m.efm_con_max_dof + CON_MATVEC_THREADS_PER_GROUP - 1) // CON_MATVEC_THREADS_PER_GROUP
+            blk_rec = grp_per_slot * dof_per_lane
+          wp.launch(
+            _eff_mul_add_contact_blocks(check_skip, blk_rec, det_atomics),
+            dim=(slots_blk, CON_MATVEC_THREADS_PER_GROUP),
+            inputs=[
+              m.efm_con_stride,
+              d.contact.worldid,
+              con_data.dof,
+              con_data.nnz,
+              con_data.sort_val,
+              con_data.grp_start,
+              con_data.grp_badr,
+              con_data.dense_grp_ids,
+              con_data.ndense,
+              con_data.B_pool,
+              slots_blk,
+              vec,
+              skip_arr,
+            ],
+            outputs=[res],
+          )
+        nrowmax = con_data.nnz.shape[0]
+        if nrowmax > 0:
+          base_r1 = _eff_mul_add_contact(check_skip, True, 0, False)
+          slots_r1 = con_group_slots(nrowmax, 1, base_r1)
+          r1_rec = ((nrowmax + slots_r1 - 1) // slots_r1) * m.efm_con_max_dof if det_atomics else 0
+          wp.launch(
+            _eff_mul_add_contact(check_skip, True, r1_rec, det_atomics),
+            dim=slots_r1,
+            inputs=[
+              m.efm_con_stride,
+              d.contact.worldid,
+              con_data.dof,
+              con_data.val,
+              con_data.scale,
+              con_data.nnz,
+              con_data.rank1_row_ids,
+              con_data.nrank1,
+              slots_r1,
+              vec,
+              skip_arr,
+            ],
+            outputs=[res],
+          )
       else:
-        efm_con_dof, efm_con_val, efm_con_scale, _, efm_con_nnz = efm_con
-      wp.launch(
-        _eff_mul_add_contact(check_skip, m.efm_con_max_dof if det_atomics else 0, det_atomics),
-        dim=d.naconmax,
-        inputs=[
-          d.contact.worldid,
-          efm_con_dof,
-          efm_con_val,
-          efm_con_scale,
-          efm_con_nnz,
-          vec,
-          skip_arr,
-        ],
-        outputs=[res],
-      )
+        efm_con_dof, efm_con_val, efm_con_scale, _, efm_con_nnz = con_data[:5]
+        wp.launch(
+          _eff_mul_add_contact(check_skip, False, m.efm_con_max_dof if det_atomics else 0, det_atomics),
+          dim=efm_con_nnz.shape[0],
+          inputs=[
+            m.efm_con_stride,
+            d.contact.worldid,
+            efm_con_dof,
+            efm_con_val,
+            efm_con_scale,
+            efm_con_nnz,
+            efm_con_nnz,
+            efm_con_nnz,
+            0,
+            vec,
+            skip_arr,
+          ],
+          outputs=[res],
+        )
     if m.has_fluid and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER)):
       wp.launch(
         _eff_mul_fluid(check_skip),
@@ -5495,14 +5758,62 @@ def _eff_fold_tw_diag_efc_dense(
 
 
 @cache_kernel
-def _eff_fold_contact_rank1(max_dof: int, deterministic: bool = False):
+def _eff_fold_contact_blocks(max_records: int, deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
-    module_options["deterministic_max_records"] = max_dof
+    module_options["deterministic_max_records"] = max_records
 
   @wp.kernel(module="unique", module_options=module_options)
   def kernel(
+    # Model:
+    efm_con_stride: int,
+    # Data in:
+    contact_worldid_in: wp.array[int],
+    # In:
+    efm_con_dof_in: wp.array2d[int],
+    efm_con_nnz_in: wp.array[int],
+    sort_val_in: wp.array[int],
+    grp_start_in: wp.array[int],
+    grp_badr_in: wp.array[int],
+    dense_grp_ids_in: wp.array[int],
+    ndense_in: wp.array[int],
+    B_pool_in: wp.array[float],
+    slots: int,
+    # Out:
+    tw_diag_out: wp.array2d[float],
+  ):
+    slot, tid = wp.tid()
+    ndense = ndense_in[0]
+    d_idx = slot
+    while d_idx < ndense:
+      g = dense_grp_ids_in[d_idx]
+      rep = sort_val_in[grp_start_in[g]]
+      worldid = contact_worldid_in[rep // efm_con_stride]
+      L = efm_con_nnz_in[rep]
+      badr = grp_badr_in[g]
+      p = tid
+      while p < L:
+        diag = B_pool_in[badr + (p * (p + 1)) // 2 + p]
+        if diag != float(0.0):
+          wp.atomic_add(tw_diag_out, worldid, efm_con_dof_in[rep, p], diag)
+        p += wp.static(CON_MATVEC_THREADS_PER_GROUP)
+      d_idx += slots
+
+  return kernel
+
+
+@cache_kernel
+def _eff_fold_contact_rank1(use_list: bool, max_records: int, deterministic: bool = False):
+  module_options = {"enable_backward": False}
+  if deterministic:
+    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+    module_options["deterministic_max_records"] = max_records
+
+  @wp.kernel(module="unique", module_options=module_options)
+  def kernel(
+    # Model:
+    efm_con_stride: int,
     # Data in:
     contact_worldid_in: wp.array[int],
     nacon_in: wp.array[int],
@@ -5511,20 +5822,41 @@ def _eff_fold_contact_rank1(max_dof: int, deterministic: bool = False):
     efm_con_val_in: wp.array2d[float],
     efm_con_scale_in: wp.array[float],
     efm_con_nnz_in: wp.array[int],
+    rank1_row_ids_in: wp.array[int],
+    nrank1_in: wp.array[int],
+    slots: int,
     # Out:
     tw_diag_out: wp.array2d[float],
   ):
-    cid = wp.tid()
-    if cid >= nacon_in[0]:
+    if wp.static(use_list):
+      nrank1 = nrank1_in[0]
+      k = wp.tid()
+      while k < nrank1:
+        rowid = rank1_row_ids_in[k]
+        scale = efm_con_scale_in[rowid]
+        nnz = efm_con_nnz_in[rowid]
+        if scale != float(0.0) and nnz > 0:
+          worldid = contact_worldid_in[rowid // efm_con_stride]
+          for a in range(nnz):
+            ia = efm_con_dof_in[rowid, a]
+            va = efm_con_val_in[rowid, a]
+            wp.atomic_add(tw_diag_out, worldid, ia, scale * va * va)
+        k += slots
       return
-    scale = efm_con_scale_in[cid]
+
+    rowid = wp.tid()
+    cid = rowid // efm_con_stride
+    nacon = wp.min(nacon_in[0], contact_worldid_in.shape[0])
+    if cid >= nacon:
+      return
+    scale = efm_con_scale_in[rowid]
     if scale == 0.0:
       return
     worldid = contact_worldid_in[cid]
-    nnz = efm_con_nnz_in[cid]
+    nnz = efm_con_nnz_in[rowid]
     for a in range(nnz):
-      ia = efm_con_dof_in[cid, a]
-      va = efm_con_val_in[cid, a]
+      ia = efm_con_dof_in[rowid, a]
+      va = efm_con_val_in[rowid, a]
       wp.atomic_add(tw_diag_out, worldid, ia, scale * va * va)
 
   return kernel
@@ -5627,21 +5959,75 @@ def eff_prec_fold(
     )
 
   if passive.flex_passive_contact(m):
-    con_tuple = efm_con if efm_con is not None else build_efm_contact(m, d)
-    efm_con_dof, efm_con_val, efm_con_scale, _, efm_con_nnz = con_tuple
-    wp.launch(
-      _eff_fold_contact_rank1(m.efm_con_max_dof if det_atomics else 0, det_atomics),
-      dim=d.naconmax,
-      inputs=[
-        d.contact.worldid,
-        d.nacon,
-        efm_con_dof,
-        efm_con_val,
-        efm_con_scale,
-        efm_con_nnz,
-      ],
-      outputs=[tw_diag],
-    )
+    con_data = efm_con if efm_con is not None else build_efm_con(m, d)
+    if isinstance(con_data, EfmCon) and con_data.B_pool is not None:
+      if con_data.max_dense_groups > 0:
+        base_blk = _eff_fold_contact_blocks(0, False)
+        slots_blk = con_group_slots(con_data.max_dense_groups, CON_MATVEC_THREADS_PER_GROUP, base_blk)
+        blk_rec = 0
+        if det_atomics:
+          grp_per_slot = (con_data.max_dense_groups + slots_blk - 1) // slots_blk
+          dof_per_lane = (m.efm_con_max_dof + CON_MATVEC_THREADS_PER_GROUP - 1) // CON_MATVEC_THREADS_PER_GROUP
+          blk_rec = grp_per_slot * dof_per_lane
+        wp.launch(
+          _eff_fold_contact_blocks(blk_rec, det_atomics),
+          dim=(slots_blk, CON_MATVEC_THREADS_PER_GROUP),
+          inputs=[
+            m.efm_con_stride,
+            d.contact.worldid,
+            con_data.dof,
+            con_data.nnz,
+            con_data.sort_val,
+            con_data.grp_start,
+            con_data.grp_badr,
+            con_data.dense_grp_ids,
+            con_data.ndense,
+            con_data.B_pool,
+            slots_blk,
+          ],
+          outputs=[tw_diag],
+        )
+      nrowmax = con_data.nnz.shape[0]
+      if nrowmax > 0:
+        base_r1 = _eff_fold_contact_rank1(True, 0, False)
+        slots_r1 = con_group_slots(nrowmax, 1, base_r1)
+        r1_rec = ((nrowmax + slots_r1 - 1) // slots_r1) * m.efm_con_max_dof if det_atomics else 0
+        wp.launch(
+          _eff_fold_contact_rank1(True, r1_rec, det_atomics),
+          dim=slots_r1,
+          inputs=[
+            m.efm_con_stride,
+            d.contact.worldid,
+            d.nacon,
+            con_data.dof,
+            con_data.val,
+            con_data.scale,
+            con_data.nnz,
+            con_data.rank1_row_ids,
+            con_data.nrank1,
+            slots_r1,
+          ],
+          outputs=[tw_diag],
+        )
+    else:
+      efm_con_dof, efm_con_val, efm_con_scale, _, efm_con_nnz = con_data[:5]
+      wp.launch(
+        _eff_fold_contact_rank1(False, m.efm_con_max_dof if det_atomics else 0, det_atomics),
+        dim=efm_con_nnz.shape[0],
+        inputs=[
+          m.efm_con_stride,
+          d.contact.worldid,
+          d.nacon,
+          efm_con_dof,
+          efm_con_val,
+          efm_con_scale,
+          efm_con_nnz,
+          efm_con_nnz,
+          efm_con_nnz,
+          0,
+        ],
+        outputs=[tw_diag],
+      )
 
   if m.nefmdof > 0:
     wp.launch(
@@ -5933,7 +6319,13 @@ def eff_prec(
 
 
 @event_scope
-def eff_solve(m: Model, d: Data, qacc: wp.array2d[float], qfrc: Optional[wp.array] = None):
+def eff_solve(
+  m: Model,
+  d: Data,
+  qacc: wp.array2d[float],
+  qfrc: Optional[wp.array] = None,
+  efm_con: Optional[tuple] = None,
+):
   """Solves the effective metric system M_hat * qacc = qfrc_eff."""
   efm_r = wp.empty((d.nworld, m.nv), dtype=float) if qfrc is None else None
   if qfrc is None:
@@ -6001,7 +6393,7 @@ def eff_solve(m: Model, d: Data, qacc: wp.array2d[float], qfrc: Optional[wp.arra
   efm_nsolving.fill_(d.nworld)
   efm_iter.zero_()
   # allocated here since _pcg_iteration may run inside wp.capture_while
-  efm_con, flex_scratch = eff_mul_m_scratch(m, d)
+  efm_con, flex_scratch = eff_mul_m_scratch(m, d, efm_con=efm_con)
   chol_scratch = wp.empty((d.nworld, 3 * m.nefmdof), dtype=float) if m.efm_chol_active else None
 
   eff_prec(m, d, efm_z, rhs, x_scratch=solve_ld_scratch, chol_scratch=chol_scratch)
@@ -6028,6 +6420,9 @@ def eff_solve(m: Model, d: Data, qacc: wp.array2d[float], qfrc: Optional[wp.arra
   )
 
   max_it = m.opt.iterations
+  # Passive flex contacts can produce forces ~1e5x larger than free-vertex gravity, so the
+  # standard 1e-5 float32 relative-residual floor can stop PCG before decoupled free DOFs move.
+  tol_floor = 1e-6 if passive.flex_passive_contact(m) else 1e-5
 
   def _pcg_iteration():
     eff_mul_m(m, d, efm_Ap, efm_p, skip=efm_done, efm_con=efm_con, flex_scratch=flex_scratch)
@@ -6042,6 +6437,7 @@ def eff_solve(m: Model, d: Data, qacc: wp.array2d[float], qfrc: Optional[wp.arra
         efm_rz,
         efm_bn,
         efm_done,
+        tol_floor,
       ],
       outputs=[
         qacc,

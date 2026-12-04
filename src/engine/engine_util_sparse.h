@@ -21,6 +21,7 @@
 #include <mujoco/mjdata.h>
 #include <mujoco/mjexport.h>
 #include <mujoco/mjtype.h>
+#include "engine/engine_crossplatform.h"  // IWYU pragma: export
 #include "engine/engine_simd.h"
 
 #ifdef __cplusplus
@@ -211,18 +212,6 @@ int mju_popcount64(uint64_t x) {
 #endif
 }
 
-// count trailing zeros in 64-bit integer
-static inline
-int mju_ctz64(uint64_t x) {
-#if defined(__GNUC__) || defined(__clang__)
-  return __builtin_ctzll(x);
-#else
-  int b = 0;
-  while (!((x >> b) & 1ULL)) b++;
-  return b;
-#endif
-}
-
 // dot-product, first vector is sparse
 static inline
 mjtNum mju_dotSparse(const mjtNum* vec1, const mjtNum* vec2, int nnz1, const int* ind1) {
@@ -241,9 +230,16 @@ mjtNum mju_dotSparse(const mjtNum* vec1, const mjtNum* vec2, int nnz1, const int
     res = v4_sum(sum);
   }
 
-  // scalar part
-  for (; i < nnz1; i++) {
+  // scalar part (at most 3 remaining elements, left-to-right)
+  int rem = nnz1 - i;
+  if (rem >= 1) {
     res += vec1[i] * vec2[ind1[i]];
+    if (rem >= 2) {
+      res += vec1[i+1] * vec2[ind1[i+1]];
+      if (rem >= 3) {
+        res += vec1[i+2] * vec2[ind1[i+2]];
+      }
+    }
   }
 
   return res;

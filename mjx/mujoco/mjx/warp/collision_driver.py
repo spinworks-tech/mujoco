@@ -43,13 +43,11 @@ _cb = mjwp_types.Callback(
     **{f.name: None for f in dataclasses.fields(mjwp_types.Callback) if f.init}
 )
 
-
 @ffi.format_args_for_warp
 def _collision_shim(
     # Model
     nworld: int,
     block_dim: mjwp_types.BlockDim,
-    body_weldid: wp.array[int],
     bvh_child: wp.array[wp.vec2i],
     bvh_nodeid: wp.array[int],
     flex_activelayers: wp.array[int],
@@ -60,10 +58,14 @@ def _collision_shim(
     flex_condim: wp.array[int],
     flex_contype: wp.array[int],
     flex_dim: wp.array[int],
+    flex_edgeadr: wp.array[int],
+    flex_edgeflap: wp.array[wp.vec2i],
     flex_elem: wp.array[int],
     flex_elem_rodedge: wp.array[wp.vec2i],
     flex_elemadr: wp.array[int],
     flex_elemdataadr: wp.array[int],
+    flex_elemedge: wp.array[int],
+    flex_elemedgeadr: wp.array[int],
     flex_elemflexid: wp.array[int],
     flex_elemlayer: wp.array[int],
     flex_elemnum: wp.array[int],
@@ -86,7 +88,6 @@ def _collision_shim(
     flex_rodedge_vert: wp.array[wp.vec2i],
     flex_selfcollide: wp.array[int],
     flex_solimp: wp.array[mjwp_types.vec5],
-    flex_solmix: wp.array[float],
     flex_solref: wp.array[wp.vec2],
     flex_vert_rodelem: wp.array[int],
     flex_vertadr: wp.array[int],
@@ -110,7 +111,6 @@ def _collision_shim(
     geom_rbound: wp.array2d[float],
     geom_size: wp.array2d[wp.vec3],
     geom_solimp: wp.array2d[mjwp_types.vec5],
-    geom_solmix: wp.array2d[float],
     geom_solref: wp.array2d[wp.vec2],
     geom_surfacevel: wp.array2d[mjwp_types.vec6],
     geom_type: wp.array[int],
@@ -183,9 +183,11 @@ def _collision_shim(
     opt__deterministic: int,
     opt__disableflags: int,
     opt__enableflags: int,
+    opt__fricmix: int,
     opt__integrator: int,
     opt__sdf_initpoints: int,
     opt__sdf_iterations: int,
+    opt__solmix: int,
     opt__warn_overflow: int,
     # Data
     naccdmax: int,
@@ -230,7 +232,6 @@ def _collision_shim(
   _d.efc = _e
   _d.contact = _c
   _m.block_dim = block_dim
-  _m.body_weldid = body_weldid
   _m.bvh_child = bvh_child
   _m.bvh_nodeid = bvh_nodeid
   _m.flex_activelayers = flex_activelayers
@@ -241,10 +242,14 @@ def _collision_shim(
   _m.flex_condim = flex_condim
   _m.flex_contype = flex_contype
   _m.flex_dim = flex_dim
+  _m.flex_edgeadr = flex_edgeadr
+  _m.flex_edgeflap = flex_edgeflap
   _m.flex_elem = flex_elem
   _m.flex_elem_rodedge = flex_elem_rodedge
   _m.flex_elemadr = flex_elemadr
   _m.flex_elemdataadr = flex_elemdataadr
+  _m.flex_elemedge = flex_elemedge
+  _m.flex_elemedgeadr = flex_elemedgeadr
   _m.flex_elemflexid = flex_elemflexid
   _m.flex_elemlayer = flex_elemlayer
   _m.flex_elemnum = flex_elemnum
@@ -267,7 +272,6 @@ def _collision_shim(
   _m.flex_rodedge_vert = flex_rodedge_vert
   _m.flex_selfcollide = flex_selfcollide
   _m.flex_solimp = flex_solimp
-  _m.flex_solmix = flex_solmix
   _m.flex_solref = flex_solref
   _m.flex_vert_rodelem = flex_vert_rodelem
   _m.flex_vertadr = flex_vertadr
@@ -291,7 +295,6 @@ def _collision_shim(
   _m.geom_rbound = geom_rbound
   _m.geom_size = geom_size
   _m.geom_solimp = geom_solimp
-  _m.geom_solmix = geom_solmix
   _m.geom_solref = geom_solref
   _m.geom_surfacevel = geom_surfacevel
   _m.geom_type = geom_type
@@ -351,9 +354,11 @@ def _collision_shim(
   _m.opt.deterministic = opt__deterministic
   _m.opt.disableflags = opt__disableflags
   _m.opt.enableflags = opt__enableflags
+  _m.opt.fricmix = opt__fricmix
   _m.opt.integrator = opt__integrator
   _m.opt.sdf_initpoints = opt__sdf_initpoints
   _m.opt.sdf_iterations = opt__sdf_iterations
+  _m.opt.solmix = opt__solmix
   _m.opt.warn_overflow = opt__warn_overflow
   _m.pair_adhesion = pair_adhesion
   _m.pair_dim = pair_dim
@@ -503,7 +508,6 @@ def _collision_jax_impl(m: types.Model, d: types.Data):
           'geom_rbound',
           'geom_size',
           'geom_solimp',
-          'geom_solmix',
           'geom_solref',
           'geom_surfacevel',
           'geom_xpos',
@@ -558,7 +562,6 @@ def _collision_jax_impl(m: types.Model, d: types.Data):
   out = jf(
       d.qpos.shape[0],
       m._impl.block_dim,
-      m.body_weldid,
       m._impl.bvh_child,
       m._impl.bvh_nodeid,
       m._impl.flex_activelayers,
@@ -569,10 +572,14 @@ def _collision_jax_impl(m: types.Model, d: types.Data):
       m._impl.flex_condim,
       m._impl.flex_contype,
       m._impl.flex_dim,
+      m._impl.flex_edgeadr,
+      m._impl.flex_edgeflap,
       m._impl.flex_elem,
       m._impl.flex_elem_rodedge,
       m._impl.flex_elemadr,
       m._impl.flex_elemdataadr,
+      m._impl.flex_elemedge,
+      m._impl.flex_elemedgeadr,
       m._impl.flex_elemflexid,
       m._impl.flex_elemlayer,
       m._impl.flex_elemnum,
@@ -595,7 +602,6 @@ def _collision_jax_impl(m: types.Model, d: types.Data):
       m._impl.flex_rodedge_vert,
       m._impl.flex_selfcollide,
       m._impl.flex_solimp,
-      m._impl.flex_solmix,
       m._impl.flex_solref,
       m._impl.flex_vert_rodelem,
       m.flex_vertadr,
@@ -619,7 +625,6 @@ def _collision_jax_impl(m: types.Model, d: types.Data):
       m.geom_rbound,
       m.geom_size,
       m.geom_solimp,
-      m.geom_solmix,
       m.geom_solref,
       m._impl.geom_surfacevel,
       m.geom_type,
@@ -692,9 +697,11 @@ def _collision_jax_impl(m: types.Model, d: types.Data):
       m.opt._impl.deterministic,
       m.opt.disableflags,
       m.opt.enableflags,
+      m.opt.fricmix,
       m.opt.integrator,
       m.opt._impl.sdf_initpoints,
       m.opt._impl.sdf_iterations,
+      m.opt.solmix,
       m.opt._impl.warn_overflow,
       d._impl.naccdmax,
       d._impl.naconmax,

@@ -541,6 +541,142 @@ TEST_F(ValidateReferencesTest, AddressRangeNegativeNum) {
   EXPECT_THAT(mj_validateReferences(model.get()), IsNull());
 }
 
+TEST_F(ValidateReferencesTest, SpoolHinge) {
+  static const char xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <body name="drum">
+        <joint axis="0 0 1"/>
+        <geom name="drum" type="cylinder" size="1 1"/>
+        <site name="anchor" pos="1 0 0"/>
+      </body>
+      <geom name="static" type="cylinder" size="1 1" pos="5 0 0"/>
+      <site name="end" pos="3 0 0"/>
+    </worldbody>
+    <tendon>
+      <spatial>
+        <site site="anchor"/>
+        <geom geom="drum" turns="1"/>
+        <site site="end"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(model.get(), NotNull())
+      << "Failed to load model: " << error.data();
+  ASSERT_EQ(model->wrap_type[1], mjWRAP_SPOOL);
+
+  EXPECT_THAT(mj_validateReferences(model.get()), IsNull());
+
+  // the geom of a spool wrap is in a body whose last joint is a hinge
+  model->jnt_type[0] = mjJNT_SLIDE;
+  EXPECT_THAT(mj_validateReferences(model.get()), HasSubstr("spool wrap"));
+  model->jnt_type[0] = mjJNT_HINGE;
+  model->wrap_objid[1] = mj_name2id(model.get(), mjOBJ_GEOM, "static");
+  EXPECT_THAT(mj_validateReferences(model.get()), HasSubstr("spool wrap"));
+  model->wrap_objid[1] = model->ngeom;
+  EXPECT_THAT(mj_validateReferences(model.get()), HasSubstr("wrap_objid"));
+  model->wrap_objid[1] = mj_name2id(model.get(), mjOBJ_GEOM, "drum");
+  EXPECT_THAT(mj_validateReferences(model.get()), IsNull());
+
+  // a spool wrap is between two sites and its winding constant is finite
+  model->wrap_type[2] = mjWRAP_PULLEY;
+  EXPECT_THAT(mj_validateReferences(model.get()),
+              HasSubstr("between two sites"));
+  model->wrap_type[2] = mjWRAP_SITE;
+  mjtNum winding = model->wrap_prm[1];
+  model->wrap_prm[1] = 2 * mjMAXVAL;
+  EXPECT_THAT(mj_validateReferences(model.get()), HasSubstr("winding"));
+  model->wrap_prm[1] = winding;
+  EXPECT_THAT(mj_validateReferences(model.get()), IsNull());
+
+  // the anchor site before a spool must be in the drum body
+  int anchor = model->wrap_objid[0];
+  int anchor_body = model->site_bodyid[anchor];
+  model->site_bodyid[anchor] = 0;
+  EXPECT_THAT(mj_validateReferences(model.get()), HasSubstr("anchor site"));
+  model->site_bodyid[anchor] = anchor_body;
+  EXPECT_THAT(mj_validateReferences(model.get()), IsNull());
+}
+
+TEST_F(ValidateReferencesTest, RodBendingRange) {
+  static const char xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <flexcomp name="rod" type="grid" dim="1" count="5 1 1"
+                spacing="0.03 1 1" radius="0.005" mass="0.02">
+        <elasticity young="1e6" shear="5e5"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(model.get(), NotNull())
+      << "Failed to load model: " << error.data();
+  ASSERT_GE(model->flex_bendingadr[0], 0);
+  EXPECT_THAT(mj_validateReferences(model.get()), IsNull());
+
+  // Truncating nflexbending below 1 + nhinge * mjROD_HINGE_SIZE is rejected
+  // even when flex_plasticadr is -1.
+  int saved_nbend = model->nflexbending;
+  mjtNum saved_nhinge = model->flex_bending[model->flex_bendingadr[0]];
+  model->nflexbending = 1;
+  EXPECT_THAT(mj_validateReferences(model.get()), HasSubstr("flex_bendingadr"));
+  model->nflexbending = saved_nbend;
+
+  model->flex_bending[model->flex_bendingadr[0]] =
+      std::numeric_limits<mjtNum>::quiet_NaN();
+  EXPECT_THAT(mj_validateReferences(model.get()), HasSubstr("rod hinge count"));
+  model->flex_bending[model->flex_bendingadr[0]] = 1e30;
+  EXPECT_THAT(mj_validateReferences(model.get()), HasSubstr("rod hinge count"));
+  model->flex_bending[model->flex_bendingadr[0]] = saved_nhinge;
+  EXPECT_THAT(mj_validateReferences(model.get()), IsNull());
+
+  // Per-hinge vertex and twist-joint indices are bounds- and NaN-checked.
+  mjtNum* hinge = model->flex_bending + model->flex_bendingadr[0] + 1;
+  const mjtNum nan = std::numeric_limits<mjtNum>::quiet_NaN();
+  for (int k = 0; k < 3; k++) {
+    mjtNum saved = hinge[k];
+    for (mjtNum bad : {mjtNum(-1), mjtNum(model->flex_vertnum[0]), nan}) {
+      hinge[k] = bad;
+      EXPECT_THAT(mj_validateReferences(model.get()),
+                  HasSubstr("rod hinge vertex"));
+    }
+    hinge[k] = saved;
+  }
+  {
+    mjtNum saved = hinge[3];
+    for (mjtNum bad :
+         {mjtNum(-2), mjtNum(-0.5), mjtNum(model->flex_vertnum[0]), nan}) {
+      hinge[3] = bad;
+      EXPECT_THAT(mj_validateReferences(model.get()),
+                  HasSubstr("rod hinge vertex"));
+    }
+    // Pair record (hinge[3] >= 0) stores curvature in hinge[7], not a joint id.
+    mjtNum saved_jnt = hinge[7];
+    hinge[3] = 0;
+    hinge[7] = mjtNum(model->njnt + 100);
+    EXPECT_THAT(mj_validateReferences(model.get()), IsNull());
+    hinge[3] = saved;
+    hinge[7] = saved_jnt;
+  }
+  {
+    mjtNum saved = hinge[7];
+    for (mjtNum bad : {mjtNum(-2), mjtNum(-0.5), mjtNum(model->njnt), nan}) {
+      hinge[7] = bad;
+      EXPECT_THAT(mj_validateReferences(model.get()),
+                  HasSubstr("rod twist joint"));
+    }
+    hinge[7] = saved;
+  }
+  EXPECT_THAT(mj_validateReferences(model.get()), IsNull());
+}
+
 TEST_F(ValidateReferencesTest, GeomCondim) {
   static const char xml[] = R"(
   <mujoco>
@@ -563,6 +699,48 @@ TEST_F(ValidateReferencesTest, GeomCondim) {
   EXPECT_THAT(mj_validateReferences(model.get()), HasSubstr("geom_condim"));
   model->geom_condim[0] = -1;
   EXPECT_THAT(mj_validateReferences(model.get()), HasSubstr("geom_condim"));
+  model->geom_condim[0] = 6;
+
+  model->opt.fricmix = 3;
+  EXPECT_THAT(mj_validateReferences(model.get()), HasSubstr("opt.fricmix"));
+  model->opt.fricmix = -1;
+  EXPECT_THAT(mj_validateReferences(model.get()), HasSubstr("opt.fricmix"));
+}
+
+TEST_F(ValidateReferencesTest, OptSolMix) {
+  static const char xml[] = R"(
+  <mujoco>
+    <option solmix="series"/>
+    <worldbody>
+      <geom size="1"/>
+    </worldbody>
+  </mujoco>
+  )";
+
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(model.get(), NotNull())
+      << "Failed to load model: " << error.data();
+  EXPECT_EQ(model->opt.solmix, mjSOLMIX_SERIES);
+  EXPECT_THAT(mj_validateReferences(model.get()), IsNull());
+
+  // MJB save/load round-trip preserves opt.solmix
+  std::vector<unsigned char> buffer(mj_sizeModel(model.get()));
+  mj_saveModel(model.get(), nullptr, buffer.data(), buffer.size());
+  mjVFS vfs;
+  mj_defaultVFS(&vfs);
+  mj_addBufferVFS(&vfs, "model.mjb", buffer.data(), buffer.size());
+  MjModelPtr loaded(mj_loadModel("model.mjb", &vfs));
+  mj_deleteVFS(&vfs);
+  ASSERT_THAT(loaded.get(), NotNull());
+  EXPECT_EQ(loaded->opt.solmix, mjSOLMIX_SERIES);
+
+  model->opt.solmix = mjSOLMIX_AVERAGE;
+  EXPECT_THAT(mj_validateReferences(model.get()), IsNull());
+  model->opt.solmix = -1;
+  EXPECT_THAT(mj_validateReferences(model.get()), HasSubstr("opt.solmix"));
+  model->opt.solmix = mjSOLMIX_SERIES + 1;
+  EXPECT_THAT(mj_validateReferences(model.get()), HasSubstr("opt.solmix"));
 }
 
 TEST_F(ValidateReferencesTest, HField) {
@@ -873,6 +1051,127 @@ TEST_F(ValidateReferencesTest, BodyExcludes) {
   EXPECT_THAT(mj_validateReferences(model.get()), HasSubstr("exclude_body1"));
   model->exclude_signature[0] = (4 << 16) | 2;
   EXPECT_THAT(mj_validateReferences(model.get()), HasSubstr("exclude_body2"));
+}
+
+TEST_F(ValidateReferencesTest, SitesAndNonEmptyMeshes) {
+  static const char xml[] = R"(
+  <mujoco>
+    <asset>
+      <mesh name="m" builtin="sphere" params="0"/>
+    </asset>
+    <worldbody>
+      <geom name="g_mesh" type="mesh" mesh="m"/>
+      <geom name="g_sdf" type="sdf" mesh="m"/>
+      <site name="s_mesh" type="mesh" mesh="m"/>
+    </worldbody>
+  </mujoco>
+  )";
+
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(model.get(), NotNull())
+      << "Failed to load model: " << error.data();
+  EXPECT_THAT(mj_validateReferences(model.get()), IsNull());
+
+  // disallowed site_type values (non-compact-convex)
+  for (int bad_type : {mjGEOM_PLANE, mjGEOM_HFIELD, mjGEOM_SDF}) {
+    model->site_type[0] = bad_type;
+    EXPECT_THAT(mj_validateReferences(model.get()), HasSubstr("site_type"));
+  }
+  model->site_type[0] = mjGEOM_MESH;
+
+  // mesh site with missing mesh id (-1)
+  model->site_dataid[0] = -1;
+  EXPECT_THAT(mj_validateReferences(model.get()), HasSubstr("site_dataid"));
+  model->site_dataid[0] = 0;
+
+  // empty mesh referenced by mesh geom
+  int orig_vertnum = model->mesh_vertnum[0];
+  model->mesh_vertnum[0] = 0;
+  EXPECT_THAT(mj_validateReferences(model.get()),
+              HasSubstr("mesh geom references empty mesh"));
+
+  // empty mesh referenced by SDF geom (when mesh geom is swapped to sphere)
+  model->geom_type[0] = mjGEOM_SPHERE;
+  EXPECT_THAT(mj_validateReferences(model.get()),
+              HasSubstr("SDF geom references empty mesh"));
+
+  // empty mesh referenced by mesh site (when SDF geom is also swapped)
+  model->geom_type[1] = mjGEOM_SPHERE;
+  EXPECT_THAT(mj_validateReferences(model.get()),
+              HasSubstr("mesh site references empty mesh"));
+
+  model->mesh_vertnum[0] = orig_vertnum;
+  EXPECT_THAT(mj_validateReferences(model.get()), IsNull());
+}
+
+TEST_F(ValidateReferencesTest, SiteCollisionSensorsRejectHfieldAndSdf) {
+  static const char xml[] = R"(
+  <mujoco>
+    <asset>
+      <mesh name="m" builtin="sphere" params="0"/>
+      <hfield name="hf" nrow="2" ncol="2" size="1 1 1 0.1"/>
+    </asset>
+    <worldbody>
+      <body name="b_geom">
+        <geom name="g_sphere" type="sphere" size="0.1"/>
+      </body>
+      <body name="b_hf">
+        <geom name="g_hf" type="hfield" hfield="hf"/>
+      </body>
+      <body name="b_sdf">
+        <geom name="g_sdf" type="sdf" mesh="m"/>
+      </body>
+      <site name="s" type="sphere" size="0.1"/>
+    </worldbody>
+    <sensor>
+      <distance name="d" site1="s" geom2="g_sphere"/>
+    </sensor>
+  </mujoco>
+  )";
+
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(model.get(), NotNull())
+      << "Failed to load model: " << error.data();
+  EXPECT_THAT(mj_validateReferences(model.get()), IsNull());
+
+  int g_sphere = mj_name2id(model.get(), mjOBJ_GEOM, "g_sphere");
+  int g_hf = mj_name2id(model.get(), mjOBJ_GEOM, "g_hf");
+  int g_sdf = mj_name2id(model.get(), mjOBJ_GEOM, "g_sdf");
+  int b_hf = mj_name2id(model.get(), mjOBJ_BODY, "b_hf");
+  int b_sdf = mj_name2id(model.get(), mjOBJ_BODY, "b_sdf");
+
+  // site vs hfield geom
+  model->sensor_refid[0] = g_hf;
+  EXPECT_THAT(mj_validateReferences(model.get()), HasSubstr("sensor_objtype"));
+
+  // site vs SDF geom
+  model->sensor_refid[0] = g_sdf;
+  EXPECT_THAT(mj_validateReferences(model.get()), HasSubstr("sensor_objtype"));
+
+  // site vs body containing hfield geom
+  model->sensor_reftype[0] = mjOBJ_BODY;
+  model->sensor_refid[0] = b_hf;
+  EXPECT_THAT(mj_validateReferences(model.get()), HasSubstr("sensor_objtype"));
+
+  // site vs body containing SDF geom (reversed obj/ref order)
+  model->sensor_objtype[0] = mjOBJ_BODY;
+  model->sensor_objid[0] = b_sdf;
+  model->sensor_reftype[0] = mjOBJ_SITE;
+  model->sensor_refid[0] = 0;
+  EXPECT_THAT(mj_validateReferences(model.get()), HasSubstr("sensor_objtype"));
+
+  // negative refid rejected
+  model->sensor_objtype[0] = mjOBJ_SITE;
+  model->sensor_objid[0] = 0;
+  model->sensor_reftype[0] = mjOBJ_GEOM;
+  model->sensor_refid[0] = -1;
+  EXPECT_THAT(mj_validateReferences(model.get()), HasSubstr("sensor_objtype"));
+
+  // valid site vs sphere geom passes again
+  model->sensor_refid[0] = g_sphere;
+  EXPECT_THAT(mj_validateReferences(model.get()), IsNull());
 }
 
 TEST_F(ValidateReferencesTest, FlexPlasticMode) {
@@ -1766,6 +2065,103 @@ TEST_F(ValidateReferencesTest, SensorObjects) {
 }
 
 // The paths of tendons and the states of actuators are read without checks.
+TEST_F(ValidateReferencesTest, TendonChain) {
+  static const char xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <site name="start" pos="-1 0 1"/>
+      <geom name="c0" type="cylinder" size=".1 .1" zaxis="0 1 0"/>
+      <site name="side0" pos="0 0 .3"/>
+      <geom name="c1" type="cylinder" size=".1 .1" pos="1 0 0" zaxis="0 1 0"/>
+      <site name="side1" pos="1 0 -.3"/>
+      <site name="end" pos="2 0 1"/>
+    </worldbody>
+    <tendon>
+      <spatial>
+        <site site="start"/>
+        <geom geom="c0" sidesite="side0"/>
+        <geom geom="c1" sidesite="side1"/>
+        <site site="end"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(model.get(), NotNull())
+      << "Failed to load model: " << error.data();
+  ASSERT_EQ(model->wrap_type[1], mjWRAP_CYLINDER);
+  ASSERT_EQ(model->wrap_type[2], mjWRAP_CYLINDER);
+
+  // consecutive cylinders with side sites between two sites form a chain
+  EXPECT_THAT(mj_validateReferences(model.get()), IsNull());
+
+  // the chain is between two sites
+  EXPECT_INVALID(wrap_type[0], mjWRAP_PULLEY, "between two sites");
+  EXPECT_INVALID(wrap_type[3], mjWRAP_PULLEY, "between two sites");
+
+  // geoms in a chain are cylinders with side sites, not spheres or spools
+  EXPECT_INVALID(wrap_type[1], mjWRAP_SPHERE, "chain");
+  EXPECT_INVALID(wrap_type[2], mjWRAP_SPHERE, "chain");
+  EXPECT_INVALID(wrap_prm[1], -1, "chain");
+  EXPECT_INVALID(wrap_prm[2], -1, "chain");
+  EXPECT_INVALID(wrap_type[1], mjWRAP_SPOOL, "spool wrap");
+  EXPECT_INVALID(wrap_prm[2], model->nsite, "side site");
+
+  // a geom appears only once in a chain
+  EXPECT_INVALID(wrap_objid[2], model->wrap_objid[1], "repeated");
+}
+
+// A spool can be followed by a chain of cylinders.
+TEST_F(ValidateReferencesTest, SpoolIdler) {
+  static const char xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <body name="drum">
+        <joint axis="0 1 0"/>
+        <geom name="drum" type="cylinder" size=".04 .03" zaxis="0 1 0"/>
+        <site name="anchor" pos="0 0 .04"/>
+      </body>
+      <geom name="idler" type="cylinder" size=".02 .02" pos=".15 0 .08"
+            zaxis="0 1 0"/>
+      <site name="side" pos=".15 0 .11"/>
+      <geom name="idler2" type="cylinder" size=".02 .02" pos=".25 0 .08"
+            zaxis="0 1 0"/>
+      <site name="side2" pos=".25 0 .11"/>
+      <site name="load" pos=".3 0 -.1"/>
+    </worldbody>
+    <tendon>
+      <spatial>
+        <site site="anchor"/>
+        <geom geom="drum" turns="2"/>
+        <geom geom="idler" sidesite="side"/>
+        <geom geom="idler2" sidesite="side2"/>
+        <site site="load"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(model.get(), NotNull())
+      << "Failed to load model: " << error.data();
+  ASSERT_EQ(model->wrap_type[1], mjWRAP_SPOOL);
+  ASSERT_EQ(model->wrap_type[2], mjWRAP_CYLINDER);
+  ASSERT_EQ(model->wrap_type[3], mjWRAP_CYLINDER);
+  EXPECT_THAT(mj_validateReferences(model.get()), IsNull());
+
+  // the spool follows a site and is followed by a site or a cylinder in a chain
+  EXPECT_INVALID(wrap_type[2], mjWRAP_SPHERE, "idlers must be cylinders");
+  EXPECT_INVALID(wrap_type[2], mjWRAP_PULLEY, "between two sites");
+  EXPECT_INVALID(wrap_prm[2], -1, "chain");
+
+  // the spool geom cannot be repeated in the following chain
+  EXPECT_INVALID(wrap_objid[2], model->wrap_objid[1], "repeated");
+  EXPECT_INVALID(wrap_objid[3], model->wrap_objid[1], "repeated");
+}
+
 TEST_F(ValidateReferencesTest, TendonsAndActuators) {
   constexpr char xml[] = R"(
   <mujoco>
@@ -2582,6 +2978,32 @@ TEST_F(EngineIoTest, LogTimingDiagnosticsBufferOverflow) {
   EXPECT_EQ(body.size(), 2047u);
 #endif
   EXPECT_EQ(data->timer[mjTIMER_STEP].number, 0);
+}
+
+TEST_F(EngineIoTest, FricMixSaveLoad) {
+  struct Case {
+    const char* name;
+    mjtFricMix value;
+  };
+  const Case cases[] = {
+      {"max", mjFRICMIX_MAX},
+      {"geometric", mjFRICMIX_GEOMETRIC},
+      {"min", mjFRICMIX_MIN},
+  };
+  for (const auto& c : cases) {
+    std::string xml = std::string("<mujoco><option fricmix='") + c.name +
+                      "'/><worldbody><geom size='.1'/></worldbody></mujoco>";
+    std::array<char, 1024> error;
+    MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+    ASSERT_THAT(model.get(), NotNull()) << error.data();
+    EXPECT_EQ(model->opt.fricmix, c.value);
+
+    std::vector<char> mjb(mj_sizeModel(model.get()));
+    mj_saveModel(model.get(), nullptr, mjb.data(), mjb.size());
+    MjModelPtr loaded(mj_loadModelBuffer(mjb.data(), mjb.size()));
+    ASSERT_THAT(loaded.get(), NotNull());
+    EXPECT_EQ(loaded->opt.fricmix, c.value);
+  }
 }
 
 }  // namespace

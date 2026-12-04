@@ -172,7 +172,9 @@ TEST_F(MetricTest, FlexRodTwistHessian) {
 
 // verify passive contact metric and velocity shift on interpolated flexes
 // (trilinear volumetric, trilinear shell elastic2d="bend", quadratic, and with
-// pinned cage nodes) against central finite differences of qfrc_spring
+// pinned cage nodes) against central finite differences of qfrc_spring. The
+// contact is frictionless (condim 1): its metric is then the stiffness of the
+// normal law alone, where friction would add a velocity-dependent damping
 TEST_F(MetricTest, FlexInterpPassiveContactDerivatives) {
   struct Case {
     const char* name;
@@ -199,12 +201,12 @@ TEST_F(MetricTest, FlexInterpPassiveContactDerivatives) {
     <mujoco>
       <option integrator="discrete" gravity="0 0 0" timestep="0.002"/>
       <worldbody>
-        <geom name="floor" type="plane" size="2 2 0.1"/>
+        <geom name="floor" type="plane" size="2 2 0.1" condim="1"/>
         <flexcomp name="box" type="grid" count="3 3 3" cellcount="1 1 1"
                   spacing="0.1 0.1 0.1" radius="0.01" dim="3" mass="1.0"
                   pos="0 0 0.09" dof=")") +
                       tc.dof + R"(">
-          <contact selfcollide="none" passive="true"/>
+          <contact selfcollide="none" passive="true" condim="1"/>
           )" + tc.elasticity +
                       "\n" + tc.pin + R"(
         </flexcomp>
@@ -227,7 +229,8 @@ TEST_F(MetricTest, FlexInterpPassiveContactDerivatives) {
     for (int i = 0; i < d->ncon; i++) {
       const mjContact* con = d->contact + i;
       if (con->exclude != 4 || con->dist >= 0) continue;
-      mjtNum k = mjd_flexContactStiffness(m.get(), d.get(), con, nullptr);
+      mjtNum k = mjd_flexContactStiffness(m.get(), d.get(), con, nullptr,
+                                          nullptr, nullptr, nullptr);
       ASSERT_GT(k, 0);
       mjtNum fn = -k * con->dist;
       mjtNum force[3] = {fn * con->frame[0], fn * con->frame[1],
@@ -1327,6 +1330,1080 @@ TEST_F(MetricTest, EffUseQHDiagExactAndGeneralKDiag) {
   int tri_dof = m_gen->nv - 3;
   int tri_diag = m_gen->M_rowadr[tri_dof] + m_gen->M_rownnz[tri_dof] - 1;
   EXPECT_GT(d_gen->qH[tri_diag], d_gen->qLD[tri_diag]);
+}
+
+// Newton solver solves (M + S) * qacc_smooth = rhs directly by sparse or dense
+// Cholesky whenever 3x3-block effChol does not cover the metric (uncovered 3D
+// passive flex contacts, articulated/interpolated flexes, or 3D tetrahedral
+// flexes), without hitting mjWARN_INERTIA at iterations=1, and falls back
+// safely under tight stack.
+TEST_F(MetricTest, EffSolveNewtonDirect) {
+  auto check_residual = [](const mjModel* m, mjData* d) {
+    std::vector<mjtNum> rhs(m->nv), lhs(m->nv);
+    mju_add(rhs.data(), d->qfrc_smooth, d->efm_c, m->nv);
+    if (d->efm_ca) {
+      mju_addTo(rhs.data(), d->efm_ca, m->nv);
+    }
+    mj_mulM(m, d, lhs.data(), d->qacc_smooth);
+    mj_effMulAdd(m, d, lhs.data(), d->qacc_smooth, /*flg_contact=*/1);
+    mjtNum err = 0, norm = mju_norm(rhs.data(), m->nv);
+    ASSERT_GT(norm, 0);
+    for (int i = 0; i < m->nv; i++) {
+      mjtNum diff = lhs[i] - rhs[i];
+      err += diff * diff;
+    }
+    EXPECT_NEAR(mju_sqrt(err) / norm, 0.0, MjTol(1e-12, 5e-5));
+  };
+
+  auto rel_err = [](const mjtNum* a, const mjtNum* b, int n) {
+    mjtNum num = 0, den = 0;
+    for (int i = 0; i < n; i++) {
+      mjtNum diff = a[i] - b[i];
+      num += diff * diff;
+      den += b[i] * b[i];
+    }
+    return mju_sqrt(num / mju_max(mjMINVAL, den));
+  };
+
+  // 1. Uncovered passive flex contacts (3D tet + 2D cloth): sparse, dense,
+  // aliasing (x == b), and tight-stack fallback.
+  static constexpr char kUncoveredPassiveXml[] = R"(
+  <mujoco>
+    <option integrator="discrete" solver="Newton" iterations="1"
+            tolerance="1e-10"/>
+    <worldbody>
+      <geom type="plane" size="1 1 0.1" friction="0.6"/>
+      <flexcomp name="lower" type="grid" count="3 3 2" spacing="0.04 0.04 0.04"
+                pos="0 0 0.024" radius="0.006" mass="0.3" dim="3">
+        <contact selfcollide="none" passive="true" condim="3" friction="0.6"/>
+        <elasticity young="5e3" poisson="0.3" damping="1e-2"/>
+      </flexcomp>
+      <flexcomp name="upper" type="grid" count="4 4 1" spacing="0.04 0.04 0.04"
+                pos="0.01 0.01 0.052" radius="0.006" mass="0.2" dim="2">
+        <contact selfcollide="auto" passive="true" condim="3" friction="0.6"/>
+        <elasticity young="5e3" poisson="0.3" thickness="2e-3"
+                    elastic2d="both" damping="1e-2"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr m =
+      LoadModelFromString(kUncoveredPassiveXml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  MjDataPtr d = MakeData(m);
+  for (int i = 0; i < m->nv; i++) {
+    d->qvel[i] = 0.2 * mju_sin(0.9 * i + 0.3) - 0.1 * (i % 3 == 2);
+  }
+  mj_forward(m.get(), d.get());
+  ASSERT_GT(d->nefmcon, 0);
+  EXPECT_EQ(d->warning[mjWARN_INERTIA].number, 0);
+  ASSERT_NO_FATAL_FAILURE(check_residual(m.get(), d.get()));
+
+  // in-place aliasing (x == b) matches out-of-place solve
+  std::vector<mjtNum> rhs(m->nv);
+  mju_add(rhs.data(), d->qfrc_smooth, d->efm_c, m->nv);
+  if (d->efm_ca) {
+    mju_addTo(rhs.data(), d->efm_ca, m->nv);
+  }
+  std::vector<mjtNum> alias_buf = rhs;
+  mj_effSolve(m.get(), d.get(), alias_buf.data(), alias_buf.data());
+  for (int i = 0; i < m->nv; i++) {
+    EXPECT_MJTNUM_EQ(alias_buf[i], d->qacc_smooth[i]);
+  }
+
+  // dense Jacobian path (!mj_isSparse) matches sparse path
+  m->opt.jacobian = mjJAC_DENSE;
+  MjDataPtr d_dense = MakeData(m);
+  mju_copy(d_dense->qvel, d->qvel, m->nv);
+  mj_forward(m.get(), d_dense.get());
+  EXPECT_EQ(d_dense->warning[mjWARN_INERTIA].number, 0);
+  EXPECT_NEAR(rel_err(d_dense->qacc_smooth, d->qacc_smooth, m->nv), 0.0,
+              MjTol(1e-12, 2e-4));
+  m->opt.jacobian = mjJAC_AUTO;
+
+  // tight-stack fallback: restrict available stack so effSolveNewton backs off
+  // to PCG (which expectedly warns at iterations=1) without crashing
+  {
+    MockWarningHandler warning_handler;
+    warning_handler.ExpectWarnings("Flex stiffness is too ill-conditioned");
+    warning_handler.ExpectWarnings("Inertia matrix is too close to singular");
+    mj_markStack(d.get());
+    size_t keep = 8 * static_cast<size_t>(m->nv) * sizeof(mjtNum) + 4096;
+    size_t avail = d->narena - d->pstack - d->parena;
+    if (avail > keep) {
+      mj_stackAllocByte(d.get(), avail - keep, 8);
+    }
+    std::vector<mjtNum> fallback(m->nv);
+    mj_effSolve(m.get(), d.get(), fallback.data(), rhs.data());
+    mj_freeStack(d.get());
+    EXPECT_GT(d->warning[mjWARN_INERTIA].number, 0);
+  }
+
+  // 2. Stiff interpolated (quadratic) flex under Newton: direct Cholesky solves
+  // in one shot at iterations=1 without mjWARN_INERTIA.
+  static constexpr char kInterpXml[] = R"(
+  <mujoco>
+    <option integrator="discrete" solver="Newton" iterations="1"
+            tolerance="1e-10" timestep="0.001"/>
+    <worldbody>
+      <body name="base" pos="0 0 0.5">
+        <joint type="hinge" axis="0 1 0"/>
+        <geom type="box" size="0.02 0.02 0.02" mass="0.1"
+              contype="0" conaffinity="0"/>
+        <flexcomp name="beam" type="grid" count="5 2 2"
+                  spacing="0.04 0.03 0.03" pos="0.1 0 0" dim="3"
+                  dof="quadratic" mass="0.2" radius="0.002">
+          <elasticity young="1e7" poisson="0.3" damping="0.002"/>
+          <contact selfcollide="none" contype="0" conaffinity="0"/>
+          <pin id="0 1 2 3"/>
+        </flexcomp>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  MjModelPtr m_interp = LoadModelFromString(kInterpXml, error, sizeof(error));
+  ASSERT_THAT(m_interp.get(), NotNull()) << error;
+  MjDataPtr d_interp = MakeData(m_interp);
+  mj_forward(m_interp.get(), d_interp.get());
+  EXPECT_EQ(d_interp->warning[mjWARN_INERTIA].number, 0);
+  ASSERT_NO_FATAL_FAILURE(check_residual(m_interp.get(), d_interp.get()));
+
+  // 3. Stiff standalone 3D tet with nefmcon=0: solved directly by Cholesky
+  // under Newton at iterations=1 without invoking iterative SGS.
+  static constexpr char kStiffTetXml[] = R"(
+  <mujoco>
+    <option integrator="discrete" solver="Newton" iterations="1"
+            tolerance="1e-10" timestep="0.002"/>
+    <worldbody>
+      <flexcomp name="tet" type="grid" count="3 3 3" spacing="0.04 0.04 0.04"
+                pos="0 0 0.5" radius="0.002" mass="0.3" dim="3">
+        <elasticity young="1e6" poisson="0.3" damping="0.01"/>
+        <contact selfcollide="none" contype="0" conaffinity="0"/>
+        <pin id="0 1 2"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+  MjModelPtr m_tet = LoadModelFromString(kStiffTetXml, error, sizeof(error));
+  ASSERT_THAT(m_tet.get(), NotNull()) << error;
+  MjDataPtr d_tet = MakeData(m_tet);
+  for (int i = 0; i < m_tet->nv; i++) {
+    d_tet->qvel[i] = 0.1 * mju_sin(0.7 * i + 0.2);
+  }
+  mj_forward(m_tet.get(), d_tet.get());
+  ASSERT_EQ(d_tet->nefmcon, 0);
+  EXPECT_EQ(d_tet->warning[mjWARN_INERTIA].number, 0);
+  ASSERT_NO_FATAL_FAILURE(check_residual(m_tet.get(), d_tet.get()));
+
+  // 4. Covered 2D cloth alongside a multi-DOF stiff tendon at iterations=0:
+  // effCholCoversMetric routes to effSolveNewton without eagerly filling efm_L.
+  static constexpr char kClothTendonXml[] = R"(
+  <mujoco>
+    <option integrator="discrete" solver="Newton" iterations="0"
+            tolerance="1e-10" timestep="0.002"/>
+    <worldbody>
+      <flexcomp name="cloth" type="grid" count="4 4 1" spacing="0.05 0.05 1"
+                pos="0 0 0.5" radius="0.002" mass="0.2" dim="2">
+        <elasticity young="1e4" poisson="0.2" thickness="0.002"
+                    elastic2d="both" damping="0.01"/>
+        <contact selfcollide="none" contype="0" conaffinity="0"/>
+        <pin id="0 3"/>
+      </flexcomp>
+      <body pos="1 0 0.5">
+        <joint name="j1" type="slide" axis="1 0 0"/>
+        <geom type="sphere" size="0.02" mass="0.2" contype="0" conaffinity="0"/>
+      </body>
+      <body pos="1.2 0 0.5">
+        <joint name="j2" type="slide" axis="1 0 0"/>
+        <geom type="sphere" size="0.02" mass="0.2" contype="0" conaffinity="0"/>
+      </body>
+    </worldbody>
+    <tendon>
+      <fixed name="t" stiffness="1e5" damping="10">
+        <joint joint="j1" coef="1"/>
+        <joint joint="j2" coef="-1"/>
+      </fixed>
+    </tendon>
+  </mujoco>
+  )";
+  MjModelPtr m_ten = LoadModelFromString(kClothTendonXml, error, sizeof(error));
+  ASSERT_THAT(m_ten.get(), NotNull()) << error;
+  MjDataPtr d_ten = MakeData(m_ten);
+  d_ten->qpos[m_ten->nq - 2] = 0.05;
+  mj_forward(m_ten.get(), d_ten.get());
+  ASSERT_GT(d_ten->nefmL, 0);
+  EXPECT_EQ(d_ten->efm_L[0], 2);  // EFF_CHOL_PENDING: efm_L not filled
+  ASSERT_GT(d_ten->nefmT, 0);
+  EXPECT_EQ(d_ten->warning[mjWARN_INERTIA].number, 0);
+  ASSERT_NO_FATAL_FAILURE(check_residual(m_ten.get(), d_ten.get()));
+}
+
+// Moving rigid partners in passive flex contact:
+// 1. Exact (M + S) qacc_smooth = rhs residual under Newton (sparse and dense)
+//    and CG with friction, ensuring effCholCoversMetric falls through to
+//    effSolveNewton when a contact spans covered flex and uncovered body DOFs.
+// 2. mjd_freeGyroJoints excludes a free body in active passive flex contact and
+//    re-includes it once separated.
+// 3. mjd_flexContactStiffness scales by the lighter moving rigid body via
+//    1 / body_invweight0, and falls back to body_subtreemass when a pure-hinge
+//    body has its CoM on the hinge axis (body_invweight0 == 0).
+TEST_F(MetricTest, PassiveFlexContactMovingBodyMetric) {
+  static constexpr char kXml[] = R"(
+  <mujoco>
+    <option integrator="discrete" solver="Newton" iterations="1"
+            tolerance="1e-10" timestep="0.002"/>
+    <worldbody>
+      <flexcomp name="cloth" type="grid" count="3 3 1" spacing="0.05 0.05 1"
+                pos="0 0 0.2" radius="0.008" mass="0.36" dim="2">
+        <contact selfcollide="none" passive="true" condim="3" friction="0.6"/>
+        <elasticity young="5e3" poisson="0.2" thickness="2e-3"
+                    elastic2d="both" damping="0.01"/>
+        <pin id="0 2 6 8"/>
+      </flexcomp>
+      <body name="light_ball" pos="0 0 0.218">
+        <freejoint name="ball_jnt"/>
+        <geom type="sphere" size="0.015" mass="0.002" condim="3"
+              friction="0.6"/>
+      </body>
+      <body name="hinge_bar" pos="0.04 0 0.218">
+        <joint name="bar_jnt" type="hinge" axis="0 1 0"/>
+        <geom type="capsule" fromto="0 0 -0.01 0 0 0.01" size="0.01"
+              mass="0.05" condim="3" friction="0.6"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  char error[1024] = {0};
+  MjModelPtr m = LoadModelFromString(kXml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  MjDataPtr d = MakeData(m);
+
+  int ball_jnt = mj_name2id(m.get(), mjOBJ_JOINT, "ball_jnt");
+  int ball_dof = m->jnt_dofadr[ball_jnt];
+  int ball_qpos = m->jnt_qposadr[ball_jnt];
+  int ball_body = mj_name2id(m.get(), mjOBJ_BODY, "light_ball");
+  int bar_body = mj_name2id(m.get(), mjOBJ_BODY, "hinge_bar");
+
+  // Confirm test preconditions: ball is much lighter than a cloth vertex
+  // (0.002 vs 0.04 kg), and hinge_bar has CoM on its hinge axis.
+  ASSERT_GT(m->body_invweight0[2 * ball_body], 0);
+  ASSERT_EQ(m->body_invweight0[2 * bar_body], 0);
+  ASSERT_GT(m->body_subtreemass[bar_body], 0);
+
+  // Give tangential and angular velocities so friction rows are active.
+  d->qvel[ball_dof + 0] = 0.2;
+  d->qvel[ball_dof + 4] = 1.0;
+  d->qvel[m->nv - 1] = 0.5;
+  mj_forward(m.get(), d.get());
+
+  ASSERT_GT(d->nefmcon, 0);
+  EXPECT_EQ(d->nefc, 0);
+  EXPECT_EQ(d->warning[mjWARN_INERTIA].number, 0);
+
+  // Check exact Newton residual: (M + S) qacc_smooth == qfrc_smooth + efm_c.
+  int nv = m->nv;
+  std::vector<mjtNum> lhs(nv, 0), rhs(nv, 0);
+  mj_mulM(m.get(), d.get(), lhs.data(), d->qacc_smooth);
+  mj_effMulAdd(m.get(), d.get(), lhs.data(), d->qacc_smooth, /*flg_contact=*/1);
+  mju_add(rhs.data(), d->qfrc_smooth, d->efm_c, nv);
+  mjtNum err2 = 0, rhs2 = 0;
+  for (int i = 0; i < nv; i++) {
+    mjtNum diff = lhs[i] - rhs[i];
+    err2 += diff * diff;
+    rhs2 += rhs[i] * rhs[i];
+  }
+  EXPECT_LT(mju_sqrt(err2 / mju_max(mjMINVAL, rhs2)), MjTol(1e-10, 1e-3));
+
+  // Dense Jacobian path matches sparse Newton solution.
+  m->opt.jacobian = mjJAC_DENSE;
+  MjDataPtr d_dense = MakeData(m);
+  mju_copy(d_dense->qvel, d->qvel, nv);
+  mj_forward(m.get(), d_dense.get());
+  EXPECT_EQ(d_dense->warning[mjWARN_INERTIA].number, 0);
+  for (int i = 0; i < nv; i++) {
+    EXPECT_NEAR(d_dense->qacc_smooth[i], d->qacc_smooth[i],
+                MjTol(1e-9, 1e-2) * mju_max(1.0, mju_abs(d->qacc_smooth[i])));
+  }
+  m->opt.jacobian = mjJAC_AUTO;
+
+  // Stiffness of light_ball contact is scaled by the ball's effective mass
+  // (0.002 kg), not the much heavier cloth vertex mass (~0.04 kg).
+  bool checked_ball_k = false;
+  for (int i = 0; i < d->ncon; i++) {
+    const mjContact* con = d->contact + i;
+    if (con->exclude != 4) continue;
+    int g = con->geom[0] >= 0 ? con->geom[0] : con->geom[1];
+    if (g >= 0 && m->geom_bodyid[g] == ball_body) {
+      mjtNum k = mjd_flexContactStiffness(m.get(), d.get(), con, nullptr,
+                                          nullptr, nullptr, nullptr);
+      mjtNum expected_k =
+          mjFLEXCONTACT_OMEGA2 / m->body_invweight0[2 * ball_body];
+      EXPECT_NEAR(k, expected_k, MjTol(1e-6, 1e-2) * expected_k);
+      checked_ball_k = true;
+    }
+  }
+  EXPECT_TRUE(checked_ball_k);
+
+  // mjd_freeGyroJoints excludes ball_jnt while in active passive contact...
+  std::vector<int> gyro_jnts(m->ntree);
+  int ng = mjd_freeGyroJoints(m.get(), d.get(), gyro_jnts.data());
+  for (int k = 0; k < ng; k++) {
+    EXPECT_NE(gyro_jnts[k], ball_jnt);
+  }
+
+  // ...and includes ball_jnt again once lifted out of contact.
+  d->qpos[ball_qpos + 2] = 0.5;
+  mj_forward(m.get(), d.get());
+  ng = mjd_freeGyroJoints(m.get(), d.get(), gyro_jnts.data());
+  bool found_ball = false;
+  for (int k = 0; k < ng; k++) {
+    if (gyro_jnts[k] == ball_jnt) found_ball = true;
+  }
+  EXPECT_TRUE(found_ball);
+
+  // Verify pure-hinge CoM-on-axis fallback (body_invweight0 == 0) produces
+  // positive stiffness against a pinned flex corner.
+  mjContact synthetic_con = {};
+  synthetic_con.geom[0] = m->body_geomadr[bar_body];
+  synthetic_con.geom[1] = -1;
+  synthetic_con.flex[0] = -1;
+  synthetic_con.flex[1] = 0;
+  synthetic_con.elem[0] = -1;
+  synthetic_con.elem[1] = -1;
+  synthetic_con.vert[0] = -1;
+  synthetic_con.vert[1] = 0;  // pinned vertex (flex mass == 0)
+  mjtNum k_bar = mjd_flexContactStiffness(m.get(), d.get(), &synthetic_con,
+                                          nullptr, nullptr, nullptr, nullptr);
+  EXPECT_NEAR(
+      k_bar, mjFLEXCONTACT_OMEGA2 * m->body_subtreemass[bar_body],
+      MjTol(1e-6, 1e-2) * mjFLEXCONTACT_OMEGA2 * m->body_subtreemass[bar_body]);
+}
+
+// Verify that aggregated passive-contact CSR (d->efm_conK) matches the raw
+// rank-1 contact rows to machine precision across mj_effMulAdd,
+// mj_effMulAddIsland, mj_effLower, mj_effPrecFold, mj_forwardSkip(mjSTAGE_POS),
+// mj_copyData, dense Jacobians, and multithreaded island solves.
+TEST_F(MetricTest, ContactAggregationExactness) {
+  struct Case {
+    const char* name;
+    const char* xml;
+    int steps;
+    bool use_threadpool;
+    bool expect_asleep;
+    bool expect_compressed;
+  };
+  static const Case cases[] = {
+      {"trilinear_rotated_box",
+       R"(
+       <mujoco>
+         <option timestep="0.002" integrator="discrete" solver="CG" tolerance="1e-10"/>
+         <worldbody>
+           <geom type="plane" size="2 2 0.1" condim="3"/>
+           <body name="box" pos="0 0 0.155">
+             <freejoint/>
+             <geom type="box" size="0.12 0.12 0.05" mass="1.0" condim="3"/>
+           </body>
+           <flexcomp name="pad" type="grid" count="7 7 3" cellcount="2 2 1"
+                     spacing="0.03 0.03 0.04" radius="0.005" dim="3" mass="0.5"
+                     pos="0 0 0.055" euler="15 25 35" dof="trilinear">
+             <contact selfcollide="none" passive="true" condim="3"/>
+             <elasticity young="5e3" poisson="0.2" damping="0.01"/>
+           </flexcomp>
+         </worldbody>
+       </mujoco>
+       )",
+       5, false, false, true},
+      {"quadratic_friction_box",
+       R"(
+       <mujoco>
+         <option timestep="0.001" integrator="discrete" solver="Newton" tolerance="1e-10"/>
+         <worldbody>
+           <geom type="plane" size="2 2 0.1" condim="3"/>
+           <body name="box" pos="0 0 0.125">
+             <freejoint/>
+             <geom type="box" size="0.12 0.12 0.05" mass="1.0" condim="3"/>
+           </body>
+           <flexcomp name="pad" type="grid" count="7 7 3" cellcount="1 1 1"
+                     spacing="0.03 0.03 0.04" radius="0.005" dim="3" mass="0.5"
+                     pos="0 0 0.04" dof="quadratic">
+             <contact selfcollide="none" passive="true" condim="3"/>
+             <elasticity young="5e3" poisson="0.2" damping="0.01"/>
+           </flexcomp>
+         </worldbody>
+       </mujoco>
+       )",
+       5, false, false, true},
+      {"multi_island_net_sphere",
+       R"(
+       <mujoco>
+         <option timestep="0.002" integrator="discrete" solver="CG" tolerance="1e-10"/>
+         <worldbody>
+           <geom type="plane" size="5 5 .1"/>
+           <flexcomp name="net" type="grid" dim="2" count="5 5 1" spacing=".04 .04 1"
+                     radius=".004" mass=".1" pos="0 0 .2">
+             <contact passive="true"/>
+             <edge equality="true"/>
+             <pin id="0 4 20 24"/>
+           </flexcomp>
+           <body pos="0.02 0.02 0.225">
+             <freejoint/>
+             <geom type="sphere" size=".02" mass=".05"/>
+           </body>
+           <body pos="2 0 .05">
+             <freejoint/>
+             <geom type="box" size=".05 .05 .05" mass=".2"/>
+           </body>
+         </worldbody>
+       </mujoco>
+       )",
+       80, true, false, false},
+      {"articulated_gripper_trilinear",
+       R"(
+       <mujoco>
+         <option timestep="0.002" integrator="discrete" solver="Newton" tolerance="1e-10"/>
+         <worldbody>
+           <body name="hand" pos="0 0 0.115">
+             <joint name="lift" type="slide" axis="0 0 1"/>
+             <geom type="box" size="0.02 0.02 0.02" mass="0.5" contype="0" conaffinity="0"/>
+             <flexcomp name="pad" type="grid" count="5 5 3" cellcount="1 1 1"
+                       spacing="0.03 0.03 0.03" radius="0.005" dim="3" mass="0.3"
+                       pos="0 0 -0.09" dof="trilinear">
+               <contact selfcollide="none" passive="true" condim="3"/>
+               <elasticity young="3e3" poisson="0.2" damping="0.01"/>
+               <pin id="1 3 5 7"/>
+             </flexcomp>
+           </body>
+           <geom type="plane" size="2 2 0.1" condim="3"/>
+         </worldbody>
+       </mujoco>
+       )",
+       5, false, false, true},
+      {"dense_jacobian_trilinear",
+       R"(
+       <mujoco>
+         <option timestep="0.002" integrator="discrete" solver="CG"
+                 jacobian="dense" tolerance="1e-10"/>
+         <worldbody>
+           <geom type="plane" size="2 2 0.1" condim="3"/>
+           <body name="box" pos="0 0 0.125">
+             <freejoint/>
+             <geom type="box" size="0.12 0.12 0.05" mass="1.0" condim="3"/>
+           </body>
+           <flexcomp name="pad" type="grid" count="5 5 3" cellcount="1 1 1"
+                     spacing="0.03 0.03 0.04" radius="0.005" dim="3" mass="0.5"
+                     pos="0 0 0.04" dof="trilinear">
+             <contact selfcollide="none" passive="true" condim="3"/>
+             <elasticity young="5e3" poisson="0.2" damping="0.01"/>
+           </flexcomp>
+         </worldbody>
+       </mujoco>
+       )",
+       5, false, false, true},
+      {"sleep_trilinear_with_sleeper",
+       R"(
+       <mujoco>
+         <option timestep="0.002" integrator="discrete" solver="CG" tolerance="1e-10">
+           <flag sleep="enable"/>
+         </option>
+         <worldbody>
+           <geom type="plane" size="2 2 0.1" condim="3"/>
+           <body name="sleeper" pos="1.5 0 0.5" sleep="init">
+             <freejoint/>
+             <geom type="sphere" size="0.05" mass="0.5" contype="0" conaffinity="0"/>
+           </body>
+           <body name="box" pos="0 0 0.125">
+             <freejoint/>
+             <geom type="box" size="0.12 0.12 0.05" mass="1.0" condim="3"/>
+           </body>
+           <flexcomp name="pad" type="grid" count="7 7 3" cellcount="1 1 1"
+                     spacing="0.03 0.03 0.04" radius="0.005" dim="3" mass="0.5"
+                     pos="0 0 0.04" dof="trilinear">
+             <contact selfcollide="none" passive="true" condim="3"/>
+             <elasticity young="5e3" poisson="0.2" damping="0.01"/>
+           </flexcomp>
+         </worldbody>
+       </mujoco>
+       )",
+       5, false, true, true},
+  };
+
+  for (const Case& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    char error[1024] = {0};
+    MjModelPtr m = LoadModelFromString(tc.xml, error, sizeof(error));
+    ASSERT_THAT(m.get(), NotNull()) << error;
+    MjDataPtr d = MakeData(m);
+    if (tc.use_threadpool) {
+      mju_threadpool(d.get(), 2);
+    }
+
+    // Seed tangential velocity on awake DOFs so friction rows are active.
+    for (int i = 0; i < m->nv; i++) {
+      if (!tc.expect_asleep || d->tree_awake[m->dof_treeid[i]]) {
+        d->qvel[i] = 0.05 * ((i % 3) - 1);
+      }
+    }
+    for (int s = 0; s < tc.steps; s++) {
+      mj_step(m.get(), d.get());
+    }
+    mj_forward(m.get(), d.get());
+    ASSERT_GT(d->nefmcon, 0);
+    ASSERT_GT(d->nefmconK, 0);
+    if (tc.expect_asleep) {
+      ASSERT_LT(d->nv_awake, m->nv);
+    }
+
+    int nv = m->nv;
+    std::vector<mjtNum> vec(nv);
+    for (int i = 0; i < nv; i++) {
+      vec[i] = mju_Halton(i + 1, 3) - 0.5;
+    }
+
+    // Compare mj_effMulAdd (with aggregated efm_conK) against raw rank-1 rows
+    // (on a copy with efm_conK disabled), and check mj_copyData preserves
+    // efm_conK cleanly.
+    MjDataPtr d_copy(mj_copyData(nullptr, m.get(), d.get()));
+    EXPECT_EQ(d_copy->nefmconK, d->nefmconK);
+    MjDataPtr d_raw(mj_copyData(nullptr, m.get(), d.get()));
+    d_raw->nefmconK = 0;
+    d_raw->efm_conK = nullptr;
+
+    // Also verify mj_effPrecFold matches raw rank-1 diagonal.
+    int nfold = mj_effFoldDiagSize(m.get(), d.get(), /*island=*/-1);
+    if (nfold > 0) {
+      std::vector<mjtNum> L_agg(nfold), L_raw(nfold);
+      EXPECT_EQ(mj_effPrecFold(m.get(), d.get(), L_agg.data(), -1, 0, nullptr,
+                               1, nullptr, nullptr, nullptr, nullptr),
+                1);
+      EXPECT_EQ(mj_effPrecFold(m.get(), d_raw.get(), L_raw.data(), -1, 0,
+                               nullptr, 1, nullptr, nullptr, nullptr, nullptr),
+                1);
+      for (int i = 0; i < nfold; i++) {
+        EXPECT_NEAR(L_agg[i], L_raw[i],
+                    MjTol(1e-11, 1e-4) * mju_max(1.0, mju_abs(L_raw[i])))
+            << "mj_effPrecFold mismatch at dof " << i;
+      }
+    }
+
+    std::vector<mjtNum> res_agg(nv, 0), res_copy(nv, 0), res_raw(nv, 0);
+    mj_effMulAdd(m.get(), d.get(), res_agg.data(), vec.data(),
+                 /*flg_contact=*/1);
+    mj_effMulAdd(m.get(), d_copy.get(), res_copy.data(), vec.data(),
+                 /*flg_contact=*/1);
+    mj_effMulAdd(m.get(), d_raw.get(), res_raw.data(), vec.data(),
+                 /*flg_contact=*/1);
+    mjtNum norm_raw = mju_max(1.0, mju_norm(res_raw.data(), nv));
+    for (int i = 0; i < nv; i++) {
+      EXPECT_NEAR(res_agg[i], res_raw[i], MjTol(1e-11, 1e-4) * norm_raw)
+          << "mj_effMulAdd mismatch at dof " << i;
+      EXPECT_MJTNUM_EQ(res_copy[i], res_agg[i])
+          << "mj_copyData mismatch at dof " << i;
+    }
+
+    // Compare mj_effLower (global) between aggregated conK and raw rank-1.
+    auto eval_lower = [&](mjData* data, int island, std::vector<mjtNum>& out) {
+      int n = island >= 0 ? data->island_nv[island] : nv;
+      int nr1 = 0, nR = 0, flg_conK = 0;
+      int cap = mj_effLowerCap(m.get(), data, island, /*flg_addM=*/1, &nr1, &nR,
+                               &flg_conK);
+      std::vector<int> rownnz(n), rowadr(n), colind(cap);
+      std::vector<mjtNum> val(cap);
+      int nnz =
+          mj_effLower(m.get(), data, island, /*flg_addM=*/1, nr1, nR, flg_conK,
+                      rownnz.data(), rowadr.data(), colind.data(), val.data());
+      EXPECT_LE(nnz, cap);
+      out.assign(n, 0);
+      std::vector<mjtNum> vloc(n);
+      if (island >= 0) {
+        int adr = data->island_idofadr[island];
+        for (int k = 0; k < n; k++) vloc[k] = vec[data->map_idof2dof[adr + k]];
+      } else {
+        vloc = vec;
+      }
+      mju_mulSymVecSparse(out.data(), val.data(), vloc.data(), n, rownnz.data(),
+                          rowadr.data(), colind.data());
+    };
+    std::vector<mjtNum> low_agg, low_raw;
+    eval_lower(d.get(), -1, low_agg);
+    eval_lower(d_raw.get(), -1, low_raw);
+    EXPECT_EQ(d->efm_conK[0], 1);
+    if (tc.expect_compressed) {
+      const int* hdr = reinterpret_cast<const int*>(d->efm_conK + 1);
+      EXPECT_LT(hdr[1], hdr[3])
+          << "expected aggregated CSR nnz < raw rank-1 entries";
+    }
+    mjtNum norm_low = mju_max(1.0, mju_norm(low_raw.data(), nv));
+    for (int i = 0; i < nv; i++) {
+      EXPECT_NEAR(low_agg[i], low_raw[i], MjTol(1e-11, 1e-4) * norm_low)
+          << "mj_effLower global mismatch at dof " << i;
+    }
+
+    // Compare per-island mj_effMulAddIsland and mj_effLower when islands exist.
+    for (int isl = 0; isl < d->nisland; isl++) {
+      int inv = d->island_nv[isl];
+      int idofadr = d->island_idofadr[isl];
+      std::vector<mjtNum> vloc(inv), r_agg(inv, 0), r_raw(inv, 0);
+      for (int k = 0; k < inv; k++) {
+        vloc[k] = vec[d->map_idof2dof[idofadr + k]];
+      }
+      mj_effMulAddIsland(m.get(), d.get(), r_agg.data(), vloc.data(), isl);
+      mj_effMulAddIsland(m.get(), d_raw.get(), r_raw.data(), vloc.data(), isl);
+      mjtNum nrm = mju_max(1.0, mju_norm(r_raw.data(), inv));
+      for (int k = 0; k < inv; k++) {
+        EXPECT_NEAR(r_agg[k], r_raw[k], MjTol(1e-11, 1e-4) * nrm)
+            << "mj_effMulAddIsland mismatch island " << isl << " dof " << k;
+      }
+      std::vector<mjtNum> il_agg, il_raw;
+      eval_lower(d.get(), isl, il_agg);
+      eval_lower(d_raw.get(), isl, il_raw);
+      mjtNum nrm_l = mju_max(1.0, mju_norm(il_raw.data(), inv));
+      for (int k = 0; k < inv; k++) {
+        EXPECT_NEAR(il_agg[k], il_raw[k], MjTol(1e-11, 1e-4) * nrm_l)
+            << "mj_effLower island mismatch island " << isl << " dof " << k;
+      }
+    }
+
+    // Verify mj_forwardSkip(mjSTAGE_POS) refreshes efm_conK cleanly in place
+    // with zero arena growth and matches a fresh mj_forward.
+    size_t parena_before = d->parena;
+    MjDataPtr d_fresh = MakeData(m);
+    mju_copy(d_fresh->qpos, d->qpos, m->nq);
+    for (int i = 0; i < nv; i++) {
+      if (!tc.expect_asleep || d->tree_awake[m->dof_treeid[i]]) {
+        d->qvel[i] = -0.4 * d->qvel[i] + 0.08 * ((i % 5) - 2);
+      }
+      d_fresh->qvel[i] = d->qvel[i];
+    }
+    mj_forwardSkip(m.get(), d.get(), mjSTAGE_POS, 0);
+    mj_forward(m.get(), d_fresh.get());
+    EXPECT_EQ(d->parena, parena_before);
+    for (int i = 0; i < nv; i++) {
+      EXPECT_NEAR(
+          d->qacc_smooth[i], d_fresh->qacc_smooth[i],
+          MjTol(1e-10, 1e-3) * mju_max(1.0, mju_abs(d_fresh->qacc_smooth[i])))
+          << "forwardSkip qacc_smooth mismatch at dof " << i;
+    }
+  }
+}
+
+// Verify edge-case contracts for passive-contact CSR aggregation:
+// 1. Threaded PENDING fallback in both CG and Newton parallel island solves
+//    (does not race or mutate efm_conK while d->threadlock is active).
+// 2. Clean bailout under tight arena memory (nefmconK == 0, no overflow).
+// 3. IPC skips efm_conK reservation (efm_conK == nullptr, nefmconK == 0).
+TEST_F(MetricTest, ContactAggregationEdgeCases) {
+  // 1. Threaded PENDING fallback (CG and Newton, multi-island).
+  {
+    static constexpr char xml[] = R"(
+    <mujoco>
+      <option timestep="0.002" integrator="discrete" solver="CG"
+              tolerance="1e-14" iterations="500">
+        <flag warmstart="disable"/>
+      </option>
+      <worldbody>
+        <geom type="plane" size="5 5 0.1" condim="3"/>
+        <body name="box1" pos="0 0 0.125">
+          <freejoint/>
+          <geom type="box" size="0.12 0.12 0.05" mass="1.0" condim="3"/>
+          <body name="cap" pos="0 0 0.06">
+            <joint type="slide" axis="0 0 1" limited="true" range="0 0.1"/>
+            <geom size="0.02" mass="0.5" contype="0" conaffinity="0"/>
+          </body>
+        </body>
+        <flexcomp name="pad" type="grid" count="7 7 3" cellcount="1 1 1"
+                  spacing="0.03 0.03 0.04" radius="0.005" dim="3" mass="0.5"
+                  pos="0 0 0.04" dof="trilinear">
+          <contact selfcollide="none" passive="true" condim="3"/>
+          <elasticity young="5e3" poisson="0.2" damping="0.01"/>
+        </flexcomp>
+        <body name="box2" pos="2 0 0.045">
+          <freejoint/>
+          <geom type="box" size="0.05 0.05 0.05" mass="0.2" condim="3"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    )";
+    char error[1024] = {0};
+    MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+    ASSERT_THAT(m.get(), NotNull()) << error;
+
+    for (int solver : {mjSOL_CG, mjSOL_NEWTON}) {
+      SCOPED_TRACE(solver == mjSOL_CG ? "CG" : "Newton");
+      m->opt.solver = solver;
+      MjDataPtr d_single = MakeData(m);
+      for (int s = 0; s < 10; s++) {
+        mj_step(m.get(), d_single.get());
+      }
+      mj_forward(m.get(), d_single.get());
+      ASSERT_GE(d_single->nisland, 2);
+      ASSERT_GT(d_single->nefmcon, 0);
+      ASSERT_GT(d_single->nefmconK, 0);
+      ASSERT_GT(d_single->island_nefc[0], 0);
+      ASSERT_GT(d_single->island_nefc[1], 0);
+      EXPECT_EQ(d_single->efm_conK[0], 1);  // EFF_CONK_READY
+
+      // With warmstart disabled, forcing EFF_CONK_PENDING (2) right before
+      // parallel island mj_fwdConstraint makes workers enter effConKMulAdd
+      // while d->threadlock is active; they must fall back to raw rank-1 rows
+      // without mutating efm_conK.
+      MjDataPtr d_threaded = MakeData(m);
+      mju_threadpool(d_threaded.get(), 2);
+      mju_copy(d_threaded->qpos, d_single->qpos, m->nq);
+      mju_copy(d_threaded->qvel, d_single->qvel, m->nv);
+      mj_forward(m.get(), d_threaded.get());
+      ASSERT_GT(d_threaded->nefmconK, 0);
+      d_threaded->efm_conK[0] = 2;  // EFF_CONK_PENDING
+      mj_fwdConstraint(m.get(), d_threaded.get());
+      EXPECT_EQ(d_threaded->efm_conK[0], 2);  // still PENDING under threadlock
+      EXPECT_EQ(d_threaded->warning[mjWARN_BADQACC].number, 0);
+      mjtNum norm = mju_max(1.0, mju_norm(d_single->qacc, m->nv));
+      for (int i = 0; i < m->nv; i++) {
+        EXPECT_NEAR(d_threaded->qacc[i], d_single->qacc[i],
+                    MjTol(1e-7, 1e-3) * norm)
+            << "dof " << i;
+      }
+    }
+  }
+
+  // 2. Tight arena memory bailout: effConKReserve skips efm_conK cleanly
+  //    without starving effIslandBuild or downstream solver stack.
+  {
+    // Long kinematic chain resting on a single trilinear cell makes K_con dense
+    // across all chain+pad DOFs (large conk_bytes) while keeping peak stack
+    // small, so a tight arena fits the step cleanly while triggering bailout.
+    std::string xml = R"(
+    <mujoco>
+      <option timestep="0.002" integrator="discrete" solver="CG"
+              tolerance="1e-14" iterations="500"/>
+      <worldbody>
+        <geom type="plane" size="5 5 0.1" condim="3"/>
+        <flexcomp name="pad" type="grid" count="7 7 3" cellcount="1 1 1"
+                  spacing="0.03 0.03 0.04" radius="0.005" dim="3" mass="0.5"
+                  pos="0 0 0.04" dof="trilinear">
+          <contact selfcollide="none" passive="true" condim="3"/>
+          <elasticity young="5e3" poisson="0.2" damping="0.01"/>
+        </flexcomp>
+    )";
+    constexpr int kLinks = 80;
+    xml +=
+        "<body name=\"link0\" pos=\"0 0 0.125\">"
+        "<inertial pos=\"0 0 0\" mass=\"0.01\" "
+        "diaginertia=\"1e-3 1e-3 1e-3\"/>"
+        "<joint name=\"slide0\" type=\"slide\" axis=\"0 0 1\" limited=\"true\" "
+        "range=\"-0.0001 0.0001\" damping=\"1\"/>";
+    for (int k = 1; k < kLinks; k++) {
+      std::string ks = std::to_string(k);
+      const char* axis = (k % 2 == 0) ? "1 0 0" : "0 1 0";
+      xml += "<body name=\"link" + ks +
+             "\" pos=\"0 0 0.0005\">"
+             "<inertial pos=\"0 0 0\" mass=\"0.01\" "
+             "diaginertia=\"1e-3 1e-3 1e-3\"/>"
+             "<joint type=\"hinge\" axis=\"" +
+             axis + "\" stiffness=\"100\" damping=\"10\"/>";
+    }
+    xml +=
+        "<geom type=\"box\" size=\"0.12 0.12 0.05\" mass=\"1.0\" "
+        "pos=\"0 0 -0.04\" condim=\"3\"/>";
+    for (int k = 0; k < kLinks; k++) {
+      xml += "</body>";
+    }
+    xml += "</worldbody></mujoco>";
+    char error[1024] = {0};
+    MjModelPtr m = LoadModelFromString(xml.c_str(), error, sizeof(error));
+    ASSERT_THAT(m.get(), NotNull()) << error;
+    MjDataPtr d_full = MakeData(m);
+    // Activate the slide joint limit (nefc > 0) while keeping the end-effector
+    // box in contact with the pad so K_con couples all chain + pad DOFs.
+    int j_slide = mj_name2id(m.get(), mjOBJ_JOINT, "slide0");
+    ASSERT_GE(j_slide, 0);
+    d_full->qpos[m->jnt_qposadr[j_slide]] = -0.0002;
+    d_full->maxuse_stack = 0;
+    mj_forward(m.get(), d_full.get());
+    ASSERT_GT(d_full->nefmconK, 0);
+    ASSERT_GT(d_full->nefc, 0);
+
+    // Measure peak stack needed during mj_forward (d_full->maxuse_stack is an
+    // upper bound since it includes effConKReserve/Fill), then size arena so
+    // the step fits while effConKReserve bails out under the headroom check.
+    size_t conk_bytes = static_cast<size_t>(d_full->nefmconK) * sizeof(mjtNum);
+    size_t base_arena = d_full->parena - conk_bytes;
+    size_t need_stack = d_full->maxuse_stack;
+    // Shrink narena to just above base_arena + need_stack; verify bailout.
+    size_t tight_narena = (base_arena + need_stack + 256 + 7) & ~size_t{7};
+    ASSERT_LT(tight_narena - base_arena, 2 * conk_bytes)
+        << "test setup expects 2*conk_bytes > need_stack";
+    m->narena = tight_narena;
+
+    MjDataPtr d_tight = MakeData(m);
+    mju_copy(d_tight->qpos, d_full->qpos, m->nq);
+    mju_copy(d_tight->qvel, d_full->qvel, m->nv);
+    mj_forward(m.get(), d_tight.get());
+    EXPECT_EQ(d_tight->nefmconK, 0);
+    EXPECT_EQ(d_tight->efm_conK, nullptr);
+    EXPECT_EQ(d_tight->warning[mjWARN_CNSTRFULL].number, 0);
+    EXPECT_EQ(d_tight->warning[mjWARN_BADQACC].number, 0);
+    mjtNum norm = mju_max(1.0, mju_norm(d_full->qacc, m->nv));
+    for (int i = 0; i < m->nv; i++) {
+      EXPECT_NEAR(d_tight->qacc[i], d_full->qacc[i], MjTol(1e-7, 1e-3) * norm)
+          << "dof " << i;
+    }
+  }
+
+  // 3. IPC skips efm_conK reservation completely (no allocate-and-discard).
+  {
+    static constexpr char xml[] = R"(
+    <mujoco>
+      <option timestep="0.002" integrator="discrete" solver="Newton">
+        <flag ipc="enable"/>
+      </option>
+      <worldbody>
+        <geom type="plane" size="2 2 0.1" condim="3"/>
+        <flexcomp name="cloth" type="grid" dim="2" count="3 3 1"
+                  spacing="0.04 0.04 1" radius="0.004" mass="0.09"
+                  pos="0 0 0.004">
+          <contact passive="true" selfcollide="none" condim="3"/>
+          <elasticity young="1e3" poisson="0.2" thickness="0.002"
+                      elastic2d="both" damping="0.01"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    )";
+    char error[1024] = {0};
+    MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+    ASSERT_THAT(m.get(), NotNull()) << error;
+    MjDataPtr d = MakeData(m);
+    for (int s = 0; s < 5; s++) {
+      mj_step(m.get(), d.get());
+    }
+    mj_forward(m.get(), d.get());
+    EXPECT_EQ(d->nefmconK, 0);
+    EXPECT_EQ(d->efm_conK, nullptr);
+    EXPECT_EQ(d->warning[mjWARN_BADQACC].number, 0);
+  }
+}
+
+// Verify effContactBuild's inner stack weight cache matches the uncached
+// fallback bit-for-bit on both vertex and element interpolated contacts, and
+// evicts cleanly without starving EFMALLOC when arena headroom is tight.
+TEST_F(MetricTest, ContactBuildWeightCacheBitExact) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option timestep="0.002" integrator="discrete" solver="CG"/>
+    <worldbody>
+      <geom type="plane" size="2 2 0.1" condim="3"/>
+      <body name="box" pos="0 0 0.125">
+        <freejoint/>
+        <geom type="box" size="0.12 0.12 0.05" mass="1.0" condim="3"/>
+      </body>
+      <flexcomp name="pad" type="grid" count="9 9 3" cellcount="2 2 1"
+                spacing="0.025 0.025 0.04" radius="0.005" dim="3" mass="0.5"
+                pos="0 0 0.04" dof="trilinear">
+        <contact selfcollide="none" passive="true" condim="3"/>
+        <elasticity young="5e3" poisson="0.2" damping="0.01"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+  char error[1024] = {0};
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  MjDataPtr d_full = MakeData(m);
+  mj_fwdPosition(m.get(), d_full.get());
+  ASSERT_GT(d_full->ncon, 80);
+  ASSERT_GT(d_full->nefmcon, 0);
+  ASSERT_EQ(d_full->warning[mjWARN_CNSTRFULL].number, 0);
+
+  // Size narena so efm_con + Pass-2 mj_jacSum scratch fit after evicting the
+  // optional inner stack cache, while efm_con + cache exceeds available stack.
+  size_t conk_bytes = static_cast<size_t>(d_full->nefmconK) * sizeof(mjtNum);
+  size_t base_parena = d_full->parena - conk_bytes;
+  size_t jac_stack = 10 * static_cast<size_t>(m->nv) * sizeof(mjtNum) + 4096;
+  // Also ensure mj_fwdPosition's pre-effContactBuild stack (e.g. collision)
+  // fits by taking max with a small margin; for this model base_parena already
+  // exceeds collision stack so eviction triggers cleanly right before EFMALLOC.
+  m->narena = (base_parena + jac_stack + 7) & ~size_t{7};
+
+  MjDataPtr d_tight = MakeData(m);
+  mj_fwdPosition(m.get(), d_tight.get());
+  EXPECT_EQ(d_tight->warning[mjWARN_CNSTRFULL].number, 0);
+  ASSERT_EQ(d_tight->nefmcon, d_full->nefmcon);
+  for (int i = 0; i < d_full->nefmcon; i++) {
+    EXPECT_EQ(d_tight->efm_con_ind[i], d_full->efm_con_ind[i]) << "ind " << i;
+    EXPECT_EQ(d_tight->efm_con_val[i], d_full->efm_con_val[i]) << "val " << i;
+  }
+
+  // Sparse same-tree case: cage nodes mounted under a jointed parent share a
+  // kinematic tree so Pass 1 enters mj_jacSumCount's stack-allocating path.
+  // Use a tilted pad with in-gap contacts (large d->ncon, small d->nefmcon) so
+  // tight arenas hit the exact Pass-1 boundary where allocating cache_adr +
+  // cache_nb without reserving mj_jacSumCount scratch would overflow d->stack.
+  static constexpr char same_tree_xml[] = R"(
+  <mujoco>
+    <option timestep="0.002" integrator="discrete" jacobian="sparse"/>
+    <worldbody>
+      <geom type="plane" size="2 2 0.1" condim="1" margin="0.3" gap="0.3"/>
+      <body name="carrier" pos="0 0 0.13" euler="10 10 0">
+        <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01"/>
+        <freejoint/>
+        <flexcomp name="pad" type="grid" count="27 27 2" cellcount="2 2 1"
+                  spacing="0.025 0.025 0.04" radius="0.005" dim="3" mass="0.5"
+                  dof="trilinear">
+          <contact selfcollide="none" passive="true" condim="1"/>
+          <elasticity young="5e3" poisson="0.2" damping="0.01"/>
+          <pin id="9"/>
+        </flexcomp>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  MjModelPtr ms = LoadModelFromString(same_tree_xml, error, sizeof(error));
+  ASSERT_THAT(ms.get(), NotNull()) << error;
+  MjDataPtr ds_full = MakeData(ms);
+  mj_fwdPosition(ms.get(), ds_full.get());
+  ASSERT_GT(ds_full->ncon, 600);
+  ASSERT_GT(ds_full->nefmcon, 0);
+  ASSERT_EQ(ds_full->warning[mjWARN_CNSTRFULL].number, 0);
+
+  size_t st_conk = static_cast<size_t>(ds_full->nefmconK) * sizeof(mjtNum);
+  size_t st_base = ds_full->parena - st_conk;
+  // Minimum stack needed by effContactBuild outer arrays + Pass-2 mj_jacSum
+  // (including ASAN redzone margin). Sweep offsets across the Pass-1 cache
+  // allocation threshold so both skip-cache and partial-cache regimes run.
+  size_t st_min = 21 * static_cast<size_t>(ms->nv) * sizeof(mjtNum) +
+                  3 * static_cast<size_t>(ms->nv) * sizeof(int) +
+                  static_cast<size_t>(ds_full->ncon) * sizeof(mjtNum) + 4096;
+  for (size_t extra : {size_t{0}, size_t{1024}, size_t{2048}, size_t{4096}}) {
+    ms->narena = (st_base + st_min + extra + 7) & ~size_t{7};
+    MjDataPtr ds_tight = MakeData(ms);
+    mj_fwdPosition(ms.get(), ds_tight.get());
+    EXPECT_EQ(ds_tight->warning[mjWARN_CNSTRFULL].number, 0)
+        << "extra=" << extra;
+    ASSERT_EQ(ds_tight->nefmcon, ds_full->nefmcon) << "extra=" << extra;
+    for (int i = 0; i < ds_full->nefmcon; i++) {
+      EXPECT_EQ(ds_tight->efm_con_ind[i], ds_full->efm_con_ind[i])
+          << "extra=" << extra << " ind " << i;
+      EXPECT_EQ(ds_tight->efm_con_val[i], ds_full->efm_con_val[i])
+          << "extra=" << extra << " val " << i;
+    }
+  }
+}
+
+// Verify mj_effMulAddIsland matches mj_effMulAdd on single-island nidof==nv
+// models both when no matrix-free flex exists (delegating to mj_effMulAdd with
+// effCholReserved + passive contacts exercising stride-4 dense factorization)
+// and when a matrix-free articulated flex shares the island (no_mf == 0).
+TEST_F(MetricTest, EffMulAddIslandSingleAndMixedParity) {
+  static constexpr char kXmlClothContact[] = R"(
+  <mujoco>
+    <option integrator="discrete" timestep="0.002" solver="CG">
+      <flag sleep="enable"/>
+    </option>
+    <worldbody>
+      <geom type="sphere" pos="0 0 0" size="0.12"/>
+      <flexcomp name="cloth" type="grid" count="5 5 1" spacing="0.05 0.05 1"
+                radius="0.005" dim="2" mass="0.2" pos="0 0 0.123">
+        <contact selfcollide="none" passive="true" condim="3"/>
+        <elasticity young="5e3" poisson="0.3" thickness="0.005" damping="0.01"
+                    elastic2d="both"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+  char error[1024] = {0};
+  MjModelPtr m1 = LoadModelFromString(kXmlClothContact, error, sizeof(error));
+  ASSERT_THAT(m1, NotNull()) << error;
+  MjDataPtr d1 = MakeData(m1);
+  for (int step = 0; step < 5; step++) {
+    mj_step(m1.get(), d1.get());
+  }
+  mj_forward(m1.get(), d1.get());
+  ASSERT_EQ(d1->nisland, 1);
+  ASSERT_EQ(d1->nidof, m1->nv);
+  ASSERT_GT(d1->nefmL, 0);
+  ASSERT_GE(d1->efm_L[0], 0);  // effCholReserved holds
+
+  int nv1 = m1->nv;
+  std::vector<mjtNum> v1(nv1), r_full(nv1, 0), r_isl(nv1, 0);
+  for (int i = 0; i < nv1; i++) {
+    v1[i] = mju_Halton(i + 1, 2) - 0.5;
+  }
+  mj_effMulAdd(m1.get(), d1.get(), r_full.data(), v1.data(), /*flg_contact=*/1);
+  mj_effMulAddIsland(m1.get(), d1.get(), r_isl.data(), v1.data(), 0);
+  for (int i = 0; i < nv1; i++) {
+    EXPECT_EQ(r_isl[i], r_full[i]) << "single-island cloth dof " << i;
+  }
+
+  // Also verify effChol numeric factorization solves (M + K) x = rhs cleanly.
+  std::vector<mjtNum> rhs(nv1), x(nv1), Ax(nv1);
+  for (int i = 0; i < nv1; i++) {
+    rhs[i] = mju_Halton(i + 1, 3) - 0.5;
+  }
+  mj_effSolve(m1.get(), d1.get(), x.data(), rhs.data());
+  mj_mulM(m1.get(), d1.get(), Ax.data(), x.data());
+  mj_effMulAdd(m1.get(), d1.get(), Ax.data(), x.data(), /*flg_contact=*/1);
+  mjtNum r_norm = 0, err_norm = 0;
+  for (int i = 0; i < nv1; i++) {
+    r_norm = mju_max(r_norm, mju_abs(rhs[i]));
+    err_norm = mju_max(err_norm, mju_abs(Ax[i] - rhs[i]));
+  }
+  EXPECT_LE(err_norm, MjTol(1e-8, 1e-2) * r_norm);
+
+  // Mixed simple 2D cloth + articulated (matrix-free) 2D cloth in one island:
+  // mj_effMulAddIsland must still apply the matrix-free flex contribution.
+  static constexpr char kXmlMixed[] = R"(
+  <mujoco>
+    <option integrator="discrete" timestep="0.002" solver="CG"/>
+    <worldbody>
+      <geom type="plane" size="2 2 0.01"/>
+      <flexcomp name="simple_cloth" type="grid" count="3 3 1"
+                spacing="0.06 0.06 1" radius="0.005" dim="2" mass="0.1"
+                pos="0 0 0.004">
+        <contact selfcollide="none"/>
+        <elasticity young="4e3" poisson="0.3" thickness="0.005" damping="0.01"
+                    elastic2d="both"/>
+      </flexcomp>
+      <body name="hinged" pos="0.03 0 0.012">
+        <joint type="hinge" axis="0 1 0"/>
+        <inertial pos="0 0 0" mass="0.1" diaginertia="1e-3 1e-3 1e-3"/>
+        <flexcomp name="art_cloth" type="grid" count="3 3 1"
+                  spacing="0.06 0.06 1" radius="0.005" dim="2" mass="0.1">
+          <contact selfcollide="none"/>
+          <elasticity young="4e3" poisson="0.3" thickness="0.005" damping="0.01"
+                      elastic2d="both"/>
+          <pin id="0"/>
+        </flexcomp>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  MjModelPtr m2 = LoadModelFromString(kXmlMixed, error, sizeof(error));
+  ASSERT_THAT(m2, NotNull()) << error;
+  MjDataPtr d2 = MakeData(m2);
+  for (int i = 0; i < m2->nv; i++) {
+    d2->qpos[i] += 0.003 * (mju_Halton(i + 1, 5) - 0.5);
+  }
+  mj_forward(m2.get(), d2.get());
+  ASSERT_EQ(d2->nisland, 1);
+  ASSERT_EQ(d2->nidof, m2->nv);
+  ASSERT_GT(d2->nefmK, 0);
+
+  int nv2 = m2->nv;
+  std::vector<mjtNum> v2(nv2), rf2(nv2, 0), ri2(nv2, 0);
+  for (int i = 0; i < nv2; i++) {
+    v2[i] = mju_Halton(i + 1, 7) - 0.5;
+  }
+  mj_effMulAdd(m2.get(), d2.get(), rf2.data(), v2.data(), /*flg_contact=*/1);
+  mj_effMulAddIsland(m2.get(), d2.get(), ri2.data(), v2.data(), 0);
+  mjtNum norm2 = 0;
+  for (int i = 0; i < nv2; i++) {
+    norm2 = mju_max(norm2, mju_abs(rf2[i]));
+  }
+  ASSERT_GT(norm2, 0);
+  for (int i = 0; i < nv2; i++) {
+    EXPECT_NEAR(ri2[i], rf2[i], MjTol(1e-11, 1e-4) * norm2)
+        << "mixed-island dof " << i;
+  }
 }
 
 }  // namespace

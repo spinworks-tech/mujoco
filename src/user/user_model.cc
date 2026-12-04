@@ -119,6 +119,7 @@ int GetBodyIdFromWrap(const mjCWrap* wrap) {
       return static_cast<mjCSite*>(wrap->obj)->Body()->id;
     case mjWRAP_CYLINDER:
     case mjWRAP_SPHERE:
+    case mjWRAP_SPOOL:
       return static_cast<mjCGeom*>(wrap->obj)->GetParent()->id;
     default:
       return -1;
@@ -1193,37 +1194,9 @@ void mjCModel::ComputeSparseSizes() {
     if (bodies_[i]->parent) { body_simple_pre[bodies_[i]->parent->id] = 0; }
   }
 
-  // joint-based demotion for body_simple_pre
+  // joint-based demotion and level-2 promotion for body_simple_pre
   for (int i = 1; i < nbody; ++i) {
-    if (!body_simple_pre[i]) continue;
-
-    // demote if non-aligned, non-zero pos, or multiple rotational joints
-    mjCBody* pb       = bodies_[i];
-    int      rotfound = 0;
-    for (const auto* pj : pb->joints) {
-      bool axis_aligned = ((std::abs(pj->axis[0]) > mjEPS) +
-                           (std::abs(pj->axis[1]) > mjEPS) +
-                           (std::abs(pj->axis[2]) > mjEPS)) == 1;
-      if (rotfound ||
-          !IsNullPose(pj->pos) ||
-          ((pj->type == mjJNT_HINGE || pj->type == mjJNT_SLIDE) && !axis_aligned)) {
-        body_simple_pre[i] = 0;
-        break;
-      }
-      if (pj->type == mjJNT_BALL || pj->type == mjJNT_HINGE) { rotfound = 1; }
-    }
-    if (!body_simple_pre[i]) continue;
-
-    // promote simple bodies with only sliders to level 2
-    if (pb->dofnum > 0) {
-      body_simple_pre[i] = 2;
-      for (const auto* pj : pb->joints) {
-        if (pj->type != mjJNT_SLIDE) {
-          body_simple_pre[i] = 1;
-          break;
-        }
-      }
-    }
+    if (body_simple_pre[i]) { body_simple_pre[i] = SimpleBodyLevel(bodies_[i]); }
   }
 
   // tendon-armature-based demotion, including the armature of actuators on the tendon
@@ -3033,7 +3006,6 @@ void mjCModel::CopyTree(mjModel* m) {
     if (m->body_parentid[i] > 0) { m->body_simple[m->body_parentid[i]] = 0; }
 
     // loop over joints for this body
-    int rotfound = 0;
     for (int j = 0; j < (int)pb->joints.size(); j++) {
       // get pointer and id
       mjCJoint* pj  = pb->joints[j];
@@ -3062,19 +3034,6 @@ void mjCModel::CopyTree(mjModel* m) {
       mjuu_copyvec(m->jnt_solimp + mjNIMP * jid, pj->solimp_limit, mjNIMP);
       m->jnt_margin[jid] = (mjtNum)pj->margin;
       mjuu_copyvec(m->jnt_user + nuser_jnt * jid, pj->get_userdata().data(), nuser_jnt);
-
-      // not simple if: rotation already found, or pos not zero, or mis-aligned axis
-      bool axis_aligned = ((std::abs(pj->axis[0]) > mjEPS) +
-                           (std::abs(pj->axis[1]) > mjEPS) +
-                           (std::abs(pj->axis[2]) > mjEPS)) == 1;
-      if (rotfound ||
-          !IsNullPose(m->jnt_pos + 3 * jid) ||
-          ((pj->type == mjJNT_HINGE || pj->type == mjJNT_SLIDE) && !axis_aligned)) {
-        m->body_simple[i] = 0;
-      }
-
-      // mark rotation
-      if (pj->type == mjJNT_BALL || pj->type == mjJNT_HINGE) { rotfound = 1; }
 
       // set qpos0 and qpos_spring, check type
       switch (pj->type) {
@@ -3127,16 +3086,8 @@ void mjCModel::CopyTree(mjModel* m) {
       qposadr += pj->nq();
     }
 
-    // simple body with sliders and no rotational dofs: promote to simple level 2
-    if (m->body_simple[i] && m->body_dofnum[i]) {
-      m->body_simple[i] = 2;
-      for (int j = 0; j < (int)pb->joints.size(); j++) {
-        if (pb->joints[j]->type != mjJNT_SLIDE) {
-          m->body_simple[i] = 1;
-          break;
-        }
-      }
-    }
+    // classify simple body by joints (demote if incompatible, promote sliders-only to level 2)
+    if (m->body_simple[i]) { m->body_simple[i] = SimpleBodyLevel(pb); }
 
     // loop over geoms for this body
     for (int j = 0; j < (int)pb->geoms.size(); j++) {
@@ -3166,7 +3117,6 @@ void mjCModel::CopyTree(mjModel* m) {
       mjuu_copyvec(m->geom_pos + 3 * gid, pg->pos, 3);
       mjuu_copyvec(m->geom_quat + 4 * gid, pg->quat, 4);
       mjuu_copyvec(m->geom_friction + 3 * gid, pg->friction, 3);
-      m->geom_solmix[gid] = (mjtNum)pg->solmix;
       mjuu_copyvec(m->geom_solref + mjNREF * gid, pg->solref, mjNREF);
       mjuu_copyvec(m->geom_solimp + mjNIMP * gid, pg->solimp, mjNIMP);
       m->geom_margin[gid] = (mjtNum)pg->margin;
@@ -3219,6 +3169,7 @@ void mjCModel::CopyTree(mjModel* m) {
       m->cam_output[cid] = pc->output;
       mjuu_copyvec(m->cam_sensorsize + 2 * cid, pc->sensor_size, 2);
       mjuu_copyvec(m->cam_intrinsic + 4 * cid, pc->intrinsic, 4);
+      mjuu_copyvec(m->cam_distortion + mjNDISTCOEF * cid, pc->distortion, mjNDISTCOEF);
       mjuu_copyvec(m->cam_user + nuser_cam * cid, pc->get_userdata().data(), nuser_cam);
     }
 
@@ -3711,7 +3662,6 @@ void mjCModel::CopyObjects(mjModel* m) {
     memcpy(m->flex_matid + elem_adr, pfl->elemmatid_.data(), pfl->nelem * sizeof(int));
     m->flex_group[i]    = pfl->group;
     m->flex_priority[i] = pfl->priority;
-    m->flex_solmix[i]   = (mjtNum)pfl->solmix;
     mjuu_copyvec(m->flex_solref + mjNREF * i, pfl->solref, mjNREF);
     mjuu_copyvec(m->flex_solimp + mjNIMP * i, pfl->solimp, mjNIMP);
     m->flex_radius[i] = (mjtNum)pfl->radius;
@@ -3901,7 +3851,7 @@ void mjCModel::CopyObjects(mjModel* m) {
     for (int k = 0; k < pfl->nedge; k++) {
       m->flex_edge[2 * (edge_adr + k)]     = pfl->edge[k].first;
       m->flex_edge[2 * (edge_adr + k) + 1] = pfl->edge[k].second;
-      if (pfl->dim == 2 && (pfl->elastic2d == 1 || pfl->elastic2d == 3)) {
+      if (pfl->dim == 2 && !pfl->flaps.empty()) {
         m->flex_edgeflap[2 * (edge_adr + k) + 0] = pfl->flaps[k].vertices[2];
         m->flex_edgeflap[2 * (edge_adr + k) + 1] = pfl->flaps[k].vertices[3];
       } else {
@@ -4164,6 +4114,12 @@ void mjCModel::CopyObjects(mjModel* m) {
       if (pte->path[j]->Type() == mjWRAP_SPHERE || pte->path[j]->Type() == mjWRAP_CYLINDER) {
         m->wrap_prm[adr + j] = (mjtNum)pte->path[j]->sideid;
       }
+
+      // spool: winding angle in qpos0 in the sense of the hinge, requested by the turns, which
+      // mj_setConst refines
+      if (pte->path[j]->Type() == mjWRAP_SPOOL) {
+        m->wrap_prm[adr + j] = (mjtNum)(2 * mjPI * pte->path[j]->spec.turns);
+      }
     }
 
     // advance address counter
@@ -4396,6 +4352,32 @@ void mjCModel::CopyObjects(mjModel* m) {
 // NOLINTEND(readability/fn_size)
 
 
+// classify a candidate simple body by its joints: 0 = not simple, 1 = simple, 2 = sliders only
+mjtByte mjCModel::SimpleBodyLevel(const mjCBody* pb) {
+  int rotfound  = 0;
+  int slidemask = 0;
+  for (const mjCJoint* pj : pb->joints) {
+    if (rotfound || !IsNullPose(pj->pos)) { return 0; }
+    if (pj->type == mjJNT_FREE) { return 1; }
+    if (pj->type == mjJNT_BALL) {
+      rotfound = 1;
+      continue;
+    }
+    int axismask = ((std::abs(pj->axis[0]) > mjEPS) << 0) |
+                   ((std::abs(pj->axis[1]) > mjEPS) << 1) |
+                   ((std::abs(pj->axis[2]) > mjEPS) << 2);
+    if (axismask != 1 && axismask != 2 && axismask != 4) { return 0; }
+    if (pj->type == mjJNT_SLIDE) {
+      if (slidemask & axismask) { return 0; }
+      slidemask |= axismask;
+    } else if (pj->type == mjJNT_HINGE) {
+      rotfound = 1;
+    }
+  }
+  return (slidemask && !rotfound) ? 2 : 1;
+}
+
+
 // finalize simple bodies/dofs including tendon information
 void mjCModel::FinalizeSimple(mjModel* m) {
   // demote bodies affected by inertia-bearing tendon to non-simple, the armature of actuators on
@@ -4416,7 +4398,9 @@ void mjCModel::FinalizeSimple(mjModel* m) {
       int objid = m->wrap_objid[j];
       if (m->wrap_type[j] == mjWRAP_JOINT) { m->body_simple[m->jnt_bodyid[objid]] = 0; }
       if (m->wrap_type[j] == mjWRAP_SITE) { m->body_simple[m->site_bodyid[objid]] = 0; }
-      if (m->wrap_type[j] == mjWRAP_CYLINDER || m->wrap_type[j] == mjWRAP_SPHERE) {
+      if (m->wrap_type[j] == mjWRAP_CYLINDER ||
+          m->wrap_type[j] == mjWRAP_SPHERE ||
+          m->wrap_type[j] == mjWRAP_SPOOL) {
         m->body_simple[m->geom_bodyid[objid]] = 0;
       }
     }
@@ -5578,7 +5562,9 @@ int mjCModel::DiscardVisual(const mjVFS* vfs) {
   }
   for (const mjCTendon* tendon : tendons_) {
     for (const mjCWrap* wrap : tendon->path) {
-      if (wrap->Type() == mjWRAP_SPHERE || wrap->Type() == mjWRAP_CYLINDER) {
+      if (wrap->Type() == mjWRAP_SPHERE ||
+          wrap->Type() == mjWRAP_CYLINDER ||
+          wrap->Type() == mjWRAP_SPOOL) {
         keep(mjOBJ_GEOM, wrap->name);
       }
     }
@@ -7134,6 +7120,32 @@ void mjCModel::TryCompile(mjModel*& m, mjData*& d, const mjVFS* vfs) {
     mj_setTotalmass(m, compiler.settotalmass);
   }
 
+  // cable with zero stiffness: the pull-only tension is zero, so damping has no effect
+  for (int i = 0; i < m->ntendon; i++) {
+    const mjtNum* lengthspring = m->tendon_lengthspring + 2 * i;
+    if (m->tendon_type[i] != mjTENDON_SPATIAL ||
+        lengthspring[0] != 0 ||
+        !(lengthspring[1] > 0) ||
+        m->tendon_stiffness[i] ||
+        !mju_isZero(m->tendon_stiffnesspoly + mjNPOLY * i, mjNPOLY)) {
+      continue;
+    }
+    bool damped = m->tendon_damping[i] || !mju_isZero(m->tendon_dampingpoly + mjNPOLY * i, mjNPOLY);
+    for (int k = 0; k < m->nactuator && !damped; k++) {
+      if (m->actuator_trntype[k] != mjTRN_TENDON || m->actuator_trnid[2 * k] != i) { continue; }
+      mjtNum gear = m->actuator_gear[6 * m->actuator_outadr[k]];
+      damped      = gear && (m->actuator_damping[k] ||
+                             !mju_isZero(m->actuator_dampingpoly + mjNPOLY * k, mjNPOLY));
+    }
+    if (damped) {
+      AddWarning(
+          "cable tendon (spatial, springlength '0 L') has zero stiffness, so its damping and the "
+          "damping of actuators on it have no effect: give the cable stiffness, or model the "
+          "damping on a joint",
+          tendons_[i]);
+    }
+  }
+
   // set arena size into m->narena
   if (memory != -1) {
     // memory size is user-specified in bytes
@@ -7366,6 +7378,45 @@ void mjCModel::TryCompile(mjModel*& m, mjData*& d, const mjVFS* vfs) {
   if (validationerr) {  // SHOULD NOT OCCUR
     // m and d will be deleted by the catch statement in mjCModel::Compile()
     throw mjCError(0, "%s", validationerr);
+  }
+
+  // warn when a self-colliding 1D circular flex under IPC has edge length < 2*radius:
+  // only adjacent edges are excluded from self-contact, so edges two apart start inside
+  // the 2*radius physical standoff
+  if ((enableflags & mjENBL_IPC) && !(disableflags & mjDSBL_CONTACT)) {
+    for (int f = 0; f < m->nflex; f++) {
+      if (m->flex_dim[f] != 1 ||
+          m->flex_interp[f] ||
+          m->flex_rigid[f] ||
+          m->flex_radius[f] <= 0 ||
+          m->flex_edgenum[f] < 3 ||
+          m->flex_selfcollide[f] == mjFLEXSELF_NONE ||
+          !(m->flex_contype[f] & m->flex_conaffinity[f]) ||
+          mj_rodBoxSize(m, f, nullptr)) {
+        continue;
+      }
+      mjtNum thresh     = (1 - 1e-6) * 2 * m->flex_radius[f];
+      mjtNum minlen     = thresh;
+      bool   short_edge = false;
+      int    ea         = m->flex_edgeadr[f];
+      for (int e = 0; e < m->flex_edgenum[f]; e++) {
+        if (!m->flexedge_rigid[ea + e] && m->flexedge_length0[ea + e] < minlen) {
+          minlen     = m->flexedge_length0[ea + e];
+          short_edge = true;
+        }
+      }
+      if (short_edge) {
+        char msg[256];
+        snprintf(msg,
+                 sizeof(msg),
+                 "IPC mode: 1D flex '%s' has self-collision enabled with rest edge length %g "
+                 "< 2*radius (%g); non-adjacent edges start inside the physical standoff",
+                 flexes_[f]->name.c_str(),
+                 (double)minlen,
+                 (double)(2 * m->flex_radius[f]));
+        AddWarning(msg, flexes_[f]);
+      }
+    }
   }
 
   // delete partial mjData (no plugins), make a complete one
@@ -8001,7 +8052,6 @@ void mjCModel::BackValues(const mjModel* m, bool tospec, bool write) {
     copy(pg->spec.solref, pg->solref, m->geom_solref + mjNREF * i, mjNREF);
     copy(pg->spec.solimp, pg->solimp, m->geom_solimp + mjNIMP * i, mjNIMP);
     copy(pg->spec.rgba, pg->rgba, m->geom_rgba + 4 * i, 4);
-    copy(&pg->spec.solmix, &pg->solmix, m->geom_solmix + i);
     copy(&pg->spec.margin, &pg->margin, m->geom_margin + i);
     copy(&pg->spec.gap, &pg->gap, m->geom_gap + i);
     copy(&pg->spec.adhesion, &pg->adhesion, m->geom_adhesion + i);
@@ -8133,6 +8183,7 @@ void mjCModel::BackValues(const mjModel* m, bool tospec, bool write) {
     }
 
     copy(&pc->spec.ipd, &pc->ipd, m->cam_ipd + i);
+    copy(pc->spec.distortion, pc->distortion, m->cam_distortion + mjNDISTCOEF * i, mjNDISTCOEF);
     copyvector(pc->spec_userdata_, pc->userdata_, m->cam_user + nuser_cam * i, nuser_cam);
   }
 
