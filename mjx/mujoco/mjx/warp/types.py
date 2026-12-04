@@ -229,6 +229,8 @@ class ModelWarp(PyTreeNode):
   body_fluid_box_adr: np.ndarray
   body_fluid_ellipsoid: np.ndarray
   body_fluid_ellipsoid_adr: np.ndarray
+  body_fluid_geomadr: np.ndarray
+  body_fluid_geomnum: np.ndarray
   body_freeadr: np.ndarray
   body_is_free: np.ndarray
   body_isdofancestor: np.ndarray
@@ -1060,6 +1062,8 @@ _NDIM = {
         'body_fluid_box_adr': 1,
         'body_fluid_ellipsoid': 1,
         'body_fluid_ellipsoid_adr': 1,
+        'body_fluid_geomadr': 1,
+        'body_fluid_geomnum': 1,
         'body_freeadr': 1,
         'body_geomadr': 1,
         'body_geomnum': 1,
@@ -1963,6 +1967,8 @@ _BATCH_DIM = {
         'body_fluid_box_adr': False,
         'body_fluid_ellipsoid': False,
         'body_fluid_ellipsoid_adr': False,
+        'body_fluid_geomadr': False,
+        'body_fluid_geomnum': False,
         'body_freeadr': False,
         'body_geomadr': False,
         'body_geomnum': False,

@@ -98,6 +98,8 @@ def _forward_shim(
     body_fluid_box_adr: wp.array[int],
     body_fluid_ellipsoid: wp.array[bool],
     body_fluid_ellipsoid_adr: wp.array[int],
+    body_fluid_geomadr: wp.array[int],
+    body_fluid_geomnum: wp.array[int],
     body_freeadr: wp.array[int],
     body_geomadr: wp.array[int],
     body_geomnum: wp.array[int],
@@ -841,6 +843,8 @@ def _forward_shim(
   _m.body_fluid_box_adr = body_fluid_box_adr
   _m.body_fluid_ellipsoid = body_fluid_ellipsoid
   _m.body_fluid_ellipsoid_adr = body_fluid_ellipsoid_adr
+  _m.body_fluid_geomadr = body_fluid_geomadr
+  _m.body_fluid_geomnum = body_fluid_geomnum
   _m.body_freeadr = body_freeadr
   _m.body_geomadr = body_geomadr
   _m.body_geomnum = body_geomnum
@@ -2438,6 +2442,8 @@ def _forward_jax_impl(m: types.Model, d: types.Data):
       m._impl.body_fluid_box_adr,
       m._impl.body_fluid_ellipsoid,
       m._impl.body_fluid_ellipsoid_adr,
+      m._impl.body_fluid_geomadr,
+      m._impl.body_fluid_geomnum,
       m._impl.body_freeadr,
       m.body_geomadr,
       m.body_geomnum,
@@ -3380,6 +3386,8 @@ def _step_shim(
     body_fluid_box_adr: wp.array[int],
     body_fluid_ellipsoid: wp.array[bool],
     body_fluid_ellipsoid_adr: wp.array[int],
+    body_fluid_geomadr: wp.array[int],
+    body_fluid_geomnum: wp.array[int],
     body_freeadr: wp.array[int],
     body_geomadr: wp.array[int],
     body_geomnum: wp.array[int],
@@ -4139,6 +4147,8 @@ def _step_shim(
   _m.body_fluid_box_adr = body_fluid_box_adr
   _m.body_fluid_ellipsoid = body_fluid_ellipsoid
   _m.body_fluid_ellipsoid_adr = body_fluid_ellipsoid_adr
+  _m.body_fluid_geomadr = body_fluid_geomadr
+  _m.body_fluid_geomnum = body_fluid_geomnum
   _m.body_freeadr = body_freeadr
   _m.body_geomadr = body_geomadr
   _m.body_geomnum = body_geomnum
@@ -5777,6 +5787,8 @@ def _step_jax_impl(m: types.Model, d: types.Data):
       m._impl.body_fluid_box_adr,
       m._impl.body_fluid_ellipsoid,
       m._impl.body_fluid_ellipsoid_adr,
+      m._impl.body_fluid_geomadr,
+      m._impl.body_fluid_geomnum,
       m._impl.body_freeadr,
       m.body_geomadr,
       m.body_geomnum,

@@ -2192,8 +2192,8 @@ def _implicit_free_body(
   opt_enableflags: int,
   body_rootid: wp.array[int],
   body_dofadr: wp.array[int],
-  body_geomnum: wp.array[int],
-  body_geomadr: wp.array[int],
+  body_fluid_geomnum: wp.array[int],
+  body_fluid_geomadr: wp.array[int],
   body_mass: wp.array2d[float],
   body_inertia: wp.array2d[wp.vec3],
   jnt_actuatorid: wp.array[int],
@@ -2326,8 +2326,8 @@ def _implicit_free_body(
         lin_global = wp.spatial_bottom(cvel)
         lin_com = lin_global - wp.cross(xipos - subtree_root, ang_global)
 
-        geomadr = body_geomadr[b]
-        geomnum = body_geomnum[b]
+        geomadr = body_fluid_geomadr[b]
+        geomnum = body_fluid_geomnum[b]
 
         for g in range(geomnum):
           geomid = geomadr + g
@@ -2469,8 +2469,8 @@ def implicit_free_body(m: Model, d: Data, vec_in: wp.array2d[float], vec_out: wp
       m.opt.enableflags,
       m.body_rootid,
       m.body_dofadr,
-      m.body_geomnum,
-      m.body_geomadr,
+      m.body_fluid_geomnum,
+      m.body_fluid_geomadr,
       m.body_mass,
       m.body_inertia,
       m.jnt_actuatorid,

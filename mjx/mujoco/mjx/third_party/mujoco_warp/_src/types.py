@@ -1752,6 +1752,8 @@ class Model:
     body_is_free: is body root of a free rigid subtree       (nbody,)
     body_fluid_ellipsoid_adr: body ids with ellipsoid fluid  (nbody_fluid_ellipsoid,)
     body_fluid_box_adr: body ids with box fluid              (nbody_fluid_box,)
+    body_fluid_geomadr: first ellipsoid-fluid geom of body   (nbody,)
+    body_fluid_geomnum: geoms from first to last ellipsoid-fluid geom of body  (nbody,)
     body_freeadr: body ids of free bodies                    (nbodyfree,)
     jnt_limited_slide_hinge_adr: limited/slide/hinge jntadr
     jnt_limited_ball_adr: limited/ball jntadr
@@ -2370,6 +2372,8 @@ class Model:
   body_is_free: array("nbody", bool)
   body_fluid_ellipsoid_adr: array("nbody_fluid_ellipsoid", int)
   body_fluid_box_adr: array("nbody_fluid_box", int)
+  body_fluid_geomadr: array("nbody", int)
+  body_fluid_geomnum: array("nbody", int)
   body_freeadr: array("nbodyfree", int)
   jnt_limited_slide_hinge_adr: array("njnt_limited_slide_hinge", int)
   jnt_limited_ball_adr: array("njnt_limited_ball", int)

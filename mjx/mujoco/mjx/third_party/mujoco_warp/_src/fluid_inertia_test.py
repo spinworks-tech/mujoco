@@ -116,6 +116,36 @@ class FluidInertiaTest(absltest.TestCase):
       np.testing.assert_allclose(qacc[i], mjd.qacc, rtol=1e-3, atol=1e-3)
     self.assertGreater(np.abs(qacc[0] - qacc[1]).max(), 0.1)
 
+  def test_mixed_geoms(self):
+    """A body whose fluid geoms sit between geoms without fluid matches MuJoCo, in every integrator."""
+    xml = """
+    <mujoco>
+      <option density="1000" viscosity="1e-3" wind="0.3 0 -0.2" timestep="1e-3"/>
+      <default><geom density="1000"/></default>
+      <worldbody>
+        <body>
+          <freejoint/>
+          <geom type="box" size=".1 .1 .1"/>
+          <geom type="ellipsoid" size=".05 .1 .2" pos=".1 0 .2" fluidshape="ellipsoid"/>
+          <geom type="sphere" size=".05" pos="0 .2 0"/>
+          <geom type="capsule" size=".05 .1" pos="-.2 0 0" euler="0 90 0" fluidshape="ellipsoid"/>
+          <geom type="box" size=".02 .02 .02" pos="0 0 -.2"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    for integrator in ("Euler", "implicitfast", "implicit"):
+      mjm = mujoco.MjModel.from_xml_string(xml.replace("<option ", f'<option integrator="{integrator}" '))
+      mjd = mujoco.MjData(mjm)
+      mjd.qvel[:] = _QVEL[:6]
+      mujoco.mj_forward(mjm, mjd)
+      m, d = mjw.put_model(mjm), mjw.put_data(mjm, mjd)
+      self.assertEqual((m.body_fluid_geomadr.numpy()[1], m.body_fluid_geomnum.numpy()[1]), (1, 3))
+      for _ in range(100):
+        mujoco.mj_step(mjm, mjd)
+        mjw.step(m, d)
+      np.testing.assert_allclose(d.qvel.numpy()[0], mjd.qvel, rtol=1e-3, atol=1e-3, err_msg=integrator)
+
   def test_conserves_energy(self):
     """Without drag, the kinetic energy of the body and the fluid moving with it is conserved."""
     mjm, mjd = _load(coef="0 0 0 0 0")

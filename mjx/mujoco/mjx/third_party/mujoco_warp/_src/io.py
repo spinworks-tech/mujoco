@@ -1159,6 +1159,14 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     valid_mass = mjm.body_mass[fluid_bodyids] >= types.MJ_MINVAL
     m.body_fluid_ellipsoid[fluid_bodyids[valid_mass]] = True
   m.body_fluid_ellipsoid_adr = np.nonzero(m.body_fluid_ellipsoid)[0]
+  # the ellipsoid-fluid kernels loop over this range, not all of a body's geoms: with per-world
+  # geom_fluid, reading coef 0 of every geom made them memory-bound (ponytail: geoms between the
+  # first and last fluid geom are still read and skipped; a geom index list if that matters)
+  m.body_fluid_geomadr = mjm.body_geomadr.copy()
+  m.body_fluid_geomnum = np.zeros(mjm.nbody, dtype=int)
+  for b in np.unique(mjm.geom_bodyid[has_fluid]):
+    g = np.nonzero(has_fluid & (mjm.geom_bodyid == b))[0]
+    m.body_fluid_geomadr[b], m.body_fluid_geomnum[b] = g[0], g[-1] - g[0] + 1
   body_is_free = np.zeros(mjm.nbody, dtype=bool)
   has_one_jnt = mjm.body_jntnum == 1
   if np.any(has_one_jnt):
