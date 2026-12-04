@@ -2983,5 +2983,688 @@ TEST_F(CoreConstraintTest, FlexContactMatchesReferenceExact) {
   }
 }
 
+TEST_F(CoreConstraintTest, RegularizeConstraintMetricDenseMatchesSparseExact) {
+  // nv = 10 exercises 4-wide chunks, scalar remainder, all-zero chunks,
+  // undamped DOFs (freejoint, dms == dm) and damped/stiff DOFs (dms != dm).
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option timestep="0.01" integrator="discrete"/>
+    <worldbody>
+      <geom type="plane" size="5 5 .1"/>
+      <body pos="0 0 .14">
+        <freejoint/>
+        <geom type="sphere" size=".15" mass="1"/>
+        <body pos=".1 0 .02">
+          <joint type="hinge" axis="0 1 0" damping="2" stiffness="50"
+            limited="true" range="-0.1 0.1"/>
+          <geom type="sphere" size=".12" mass=".5"/>
+          <body pos=".1 0 0">
+            <joint type="hinge" axis="1 0 0" damping="1" stiffness="20"/>
+            <joint type="hinge" axis="0 0 1"/>
+            <geom type="sphere" size=".1" mass=".3"/>
+          </body>
+        </body>
+      </body>
+      <body pos="1.5 0 .095">
+        <joint type="slide" axis="0 0 1" damping="3"/>
+        <geom type="sphere" size=".1" mass="1"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  MjModelPtr m = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(m.get(), NotNull()) << error.data();
+  ASSERT_EQ(m->nv, 10);
+
+  // pass 0: damped/stiff DOFs (nonzero efm_sdiag); pass 1: all-zero efm_sdiag
+  std::vector<mjtNum> diagA_damp;
+  std::vector<mjtNum> expected_ratio;
+  for (int zero_sdiag : {0, 1}) {
+    if (zero_sdiag) {
+      mju_zero(m->dof_damping, m->nv);
+      mju_zero(m->jnt_stiffness, m->njnt);
+      // polynomial damping keeps efm_sdiag allocated with zero entries at rest
+      m->dof_dampingpoly[0] = 1;
+    }
+
+    m->opt.jacobian = mjJAC_DENSE;
+    MjDataPtr d_dense = MakeData(m);
+    mj_forward(m.get(), d_dense.get());
+
+    m->opt.jacobian = mjJAC_SPARSE;
+    MjDataPtr d_sparse = MakeData(m);
+    mj_forward(m.get(), d_sparse.get());
+
+    ASSERT_GT(d_dense->nefc, 0);
+    ASSERT_EQ(d_dense->nefc, d_sparse->nefc);
+    int nefc = d_dense->nefc;
+    EXPECT_EQ(std::memcmp(d_dense->efc_diagA, d_sparse->efc_diagA,
+                          nefc * sizeof(mjtNum)),
+              0)
+        << "zero_sdiag=" << zero_sdiag;
+    EXPECT_EQ(
+        std::memcmp(d_dense->efc_R, d_sparse->efc_R, nefc * sizeof(mjtNum)), 0)
+        << "zero_sdiag=" << zero_sdiag;
+    EXPECT_EQ(
+        std::memcmp(d_dense->efc_D, d_sparse->efc_D, nefc * sizeof(mjtNum)), 0)
+        << "zero_sdiag=" << zero_sdiag;
+    EXPECT_EQ(std::memcmp(d_dense->efc_KBIP, d_sparse->efc_KBIP,
+                          4 * nefc * sizeof(mjtNum)),
+              0)
+        << "zero_sdiag=" << zero_sdiag;
+
+    // damped pass: confirm mixed zero/nonzero efm_sdiag and compute reference
+    if (!zero_sdiag) {
+      ASSERT_THAT(d_dense->efm_sdiag, NotNull());
+      int n_nonzero = 0;
+      for (int c = 0; c < m->nv; ++c) {
+        n_nonzero += (d_dense->efm_sdiag[c] != 0);
+      }
+      EXPECT_GT(n_nonzero, 0);
+      EXPECT_LT(n_nonzero, m->nv);
+
+      diagA_damp.assign(d_dense->efc_diagA, d_dense->efc_diagA + nefc);
+      expected_ratio.resize(nefc);
+      for (int r = 0; r < nefc; ++r) {
+        mjtNum num = 0, den = 0;
+        for (int c = 0; c < m->nv; ++c) {
+          mjtNum J = d_dense->efc_J[r * m->nv + c];
+          if (!J) continue;
+          mjtNum Mdiag = d_dense->M[m->M_rowadr[c] + m->M_rownnz[c] - 1];
+          num += J * J / mju_max(mjMINVAL, Mdiag + d_dense->efm_sdiag[c]);
+          den += J * J / mju_max(mjMINVAL, Mdiag);
+        }
+        expected_ratio[r] = (den > mjMINVAL) ? num / den : 1;
+      }
+    } else {
+      // all-zero pass: confirm efm_sdiag is allocated and all zero
+      ASSERT_THAT(d_dense->efm_sdiag, NotNull());
+      EXPECT_TRUE(mju_isZero(d_dense->efm_sdiag, m->nv));
+      ASSERT_EQ(static_cast<int>(diagA_damp.size()), nefc);
+      for (int r = 0; r < nefc; ++r) {
+        // for multi-row contacts, mj_makeImpedance derives all rows from row 0
+        if (r > 0 && d_dense->efc_type[r] == d_dense->efc_type[r - 1] &&
+            d_dense->efc_id[r] == d_dense->efc_id[r - 1]) {
+          continue;
+        }
+        // mj_makeImpedance rescales efc_diagA via R * imp / (1-imp)
+        EXPECT_NEAR(diagA_damp[r], d_dense->efc_diagA[r] * expected_ratio[r],
+                    MjTol(3e-15, 2e-6) * diagA_damp[r])
+            << "row " << r;
+      }
+    }
+  }
+
+  // also verify elliptic contacts dense == sparse
+  m = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(m.get(), NotNull()) << error.data();
+  m->opt.cone = mjCONE_ELLIPTIC;
+  m->opt.jacobian = mjJAC_DENSE;
+  MjDataPtr d_ell_dense = MakeData(m);
+  mj_forward(m.get(), d_ell_dense.get());
+  m->opt.jacobian = mjJAC_SPARSE;
+  MjDataPtr d_ell_sparse = MakeData(m);
+  mj_forward(m.get(), d_ell_sparse.get());
+  ASSERT_GT(d_ell_dense->nefc, 0);
+  ASSERT_EQ(d_ell_dense->nefc, d_ell_sparse->nefc);
+  EXPECT_EQ(std::memcmp(d_ell_dense->efc_diagA, d_ell_sparse->efc_diagA,
+                        d_ell_dense->nefc * sizeof(mjtNum)),
+            0);
+}
+
+TEST_F(CoreConstraintTest, ContactParamFricMix) {
+  EXPECT_EQ(mjFRICMIX_MAX, 0);
+  EXPECT_EQ(mjFRICMIX_GEOMETRIC, 1);
+  EXPECT_EQ(mjFRICMIX_MIN, 2);
+
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <geom name="g1" size=".1" friction="0.16 0.04 0.01"/>
+      <body pos="0 0 0.05">
+        <freejoint/>
+        <geom name="g2" size=".1" friction="0.64 0.16 0.09"/>
+      </body>
+      <geom name="g_flex" pos="2 0 0" size=".1" friction="0.16 0.04 0.01"/>
+      <body name="fb1" pos="1.8 0 0.05">
+        <inertial pos="0 0 0" mass="0.1" diaginertia="1e-3 1e-3 1e-3"/>
+        <freejoint/>
+      </body>
+      <body name="fb2" pos="2.2 0 0.05">
+        <inertial pos="0 0 0" mass="0.1" diaginertia="1e-3 1e-3 1e-3"/>
+        <freejoint/>
+      </body>
+      <flexcomp name="fc1" type="direct" dim="1" radius=".02"
+                point="4.8 0 0  5.2 0 0" element="0 1">
+        <contact friction="0.64 0.16 0.09"/>
+      </flexcomp>
+      <flexcomp name="fc2" type="direct" dim="1" radius=".02"
+                point="5.0 -0.2 0.01  5.0 0.2 0.01" element="0 1">
+        <contact friction="0.16 0.04 0.01"/>
+      </flexcomp>
+    </worldbody>
+    <deformable>
+      <flex name="fl" dim="1" radius=".02" body="fb1 fb2" element="0 1">
+        <contact friction="0.64 0.16 0.09"/>
+      </flex>
+    </deformable>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  MjModelPtr m = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(m.get(), NotNull()) << error.data();
+  EXPECT_EQ(m->opt.fricmix, mjFRICMIX_MAX);
+  MjDataPtr d = MakeData(m);
+
+  auto expect_fri = [](const mjtNum* f, mjtNum s, mjtNum sp, mjtNum r) {
+    EXPECT_MJTNUM_EQ(f[0], s);
+    EXPECT_MJTNUM_EQ(f[1], s);
+    EXPECT_MJTNUM_EQ(f[2], sp);
+    EXPECT_MJTNUM_EQ(f[3], r);
+    EXPECT_MJTNUM_EQ(f[4], r);
+  };
+
+  int fl_id = mj_name2id(m.get(), mjOBJ_FLEX, "fl");
+  int fc1_id = mj_name2id(m.get(), mjOBJ_FLEX, "fc1");
+  int fc2_id = mj_name2id(m.get(), mjOBJ_FLEX, "fc2");
+  int g1_id = mj_name2id(m.get(), mjOBJ_GEOM, "g1");
+  int g2_id = mj_name2id(m.get(), mjOBJ_GEOM, "g2");
+  int g_flex_id = mj_name2id(m.get(), mjOBJ_GEOM, "g_flex");
+  ASSERT_GE(fl_id, 0);
+  ASSERT_GE(fc1_id, 0);
+  ASSERT_GE(fc2_id, 0);
+  ASSERT_GE(g1_id, 0);
+  ASSERT_GE(g2_id, 0);
+  ASSERT_GE(g_flex_id, 0);
+
+  struct ModeCase {
+    mjtFricMix mode;
+    mjtNum s, sp, r;
+  };
+  const ModeCase cases[] = {
+      {mjFRICMIX_MAX, 0.64, 0.16, 0.09},
+      {mjFRICMIX_GEOMETRIC, 0.32, 0.08, 0.03},
+      {mjFRICMIX_MIN, 0.16, 0.04, 0.01},
+  };
+  for (const auto& c : cases) {
+    m->opt.fricmix = c.mode;
+    mj_forward(m.get(), d.get());
+
+    int found_geom_geom = 0, found_geom_flex = 0, found_flex_flex = 0;
+    for (int i = 0; i < d->ncon; i++) {
+      const mjContact& con = d->contact[i];
+      if ((con.geom[0] == g1_id && con.geom[1] == g2_id) ||
+          (con.geom[1] == g1_id && con.geom[0] == g2_id)) {
+        found_geom_geom++;
+        expect_fri(con.friction, c.s, c.sp, c.r);
+      } else if ((con.geom[0] == g_flex_id && con.flex[1] == fl_id) ||
+                 (con.geom[1] == g_flex_id && con.flex[0] == fl_id)) {
+        found_geom_flex++;
+        expect_fri(con.friction, c.s, c.sp, c.r);
+      } else if ((con.flex[0] == fc1_id && con.flex[1] == fc2_id) ||
+                 (con.flex[0] == fc2_id && con.flex[1] == fc1_id)) {
+        found_flex_flex++;
+        expect_fri(con.friction, c.s, c.sp, c.r);
+      }
+    }
+    EXPECT_EQ(found_geom_geom, 1);
+    EXPECT_EQ(found_geom_flex, 1);
+    EXPECT_EQ(found_flex_flex, 1);
+  }
+
+  int condim;
+  mjtNum solref[mjNREF], solimp[mjNIMP], friction[5], adhesion;
+
+  // zero and negative friction operands clamp safely for GEOMETRIC
+  m->geom_friction[3 * g1_id + 0] = -0.25;
+  m->geom_friction[3 * g1_id + 1] = 0.0;
+  m->geom_friction[3 * g1_id + 2] = 0.0;
+  m->geom_friction[3 * g2_id + 0] = -0.25;
+  m->opt.fricmix = mjFRICMIX_GEOMETRIC;
+  mj_contactParam(m.get(), &condim, solref, solimp, friction, &adhesion, g1_id,
+                  g2_id, -1, -1);
+  expect_fri(friction, 0.0, 0.0, 0.0);
+
+  // priority override ignores opt.fricmix (geom-geom, geom-flex, and flex-flex)
+  m->geom_friction[3 * g1_id + 0] = 0.16;
+  m->geom_friction[3 * g1_id + 1] = 0.04;
+  m->geom_friction[3 * g1_id + 2] = 0.01;
+  m->geom_friction[3 * g2_id + 0] = 0.64;
+  m->opt.fricmix = mjFRICMIX_MIN;
+  m->geom_priority[g1_id] = 1;
+  mj_contactParam(m.get(), &condim, solref, solimp, friction, &adhesion, g1_id,
+                  g2_id, -1, -1);
+  expect_fri(friction, 0.16, 0.04, 0.01);
+
+  m->flex_priority[fl_id] = 1;
+  mj_contactParam(m.get(), &condim, solref, solimp, friction, &adhesion,
+                  g_flex_id, -1, -1, fl_id);
+  expect_fri(friction, 0.64, 0.16, 0.09);
+
+  m->flex_priority[fc1_id] = 1;
+  mj_contactParam(m.get(), &condim, solref, solimp, friction, &adhesion, -1, -1,
+                  fc1_id, fc2_id);
+  expect_fri(friction, 0.64, 0.16, 0.09);
+
+  // out-of-range runtime opt.fricmix values fall back to max
+  m->geom_priority[g1_id] = 0;
+  m->flex_priority[fl_id] = 0;
+  m->flex_priority[fc1_id] = 0;
+  for (int bad : {-1, 99}) {
+    m->opt.fricmix = bad;
+    mj_contactParam(m.get(), &condim, solref, solimp, friction, &adhesion,
+                    g1_id, g2_id, -1, -1);
+    expect_fri(friction, 0.64, 0.16, 0.09);
+    mj_contactParam(m.get(), &condim, solref, solimp, friction, &adhesion, -1,
+                    -1, fc1_id, fc2_id);
+    expect_fri(friction, 0.64, 0.16, 0.09);
+  }
+
+  // mjENBL_OVERRIDE supersedes opt.fricmix mixing
+  m->opt.fricmix = mjFRICMIX_MIN;
+  m->opt.enableflags |= mjENBL_OVERRIDE;
+  m->opt.o_friction[0] = 0.25;
+  m->opt.o_friction[1] = 0.25;
+  mj_forward(m.get(), d.get());
+  ASSERT_GT(d->ncon, 0);
+  for (int i = 0; i < d->ncon; i++) {
+    EXPECT_MJTNUM_EQ(d->contact[i].friction[0], 0.25);
+  }
+}
+
+TEST_F(CoreConstraintTest, SolMix) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <geom name="g0" type="plane" size="5 5 0.1"
+            solref="0.02 1" solimp="0.9 0.95 0.001 0.5 2"/>
+      <body pos="0 0 0.09">
+        <freejoint/>
+        <geom name="g1" type="sphere" size="0.1"
+              solref="0.004 0.5" solimp="0.5 0.8 0.005 0.3 4"/>
+      </body>
+      <body pos="1 0 0.09">
+        <freejoint/>
+        <geom name="g2" type="sphere" size="0.1" priority="1"
+              solref="0.01 0.8" solimp="0.6 0.85 0.002 0.4 3"/>
+      </body>
+      <flexcomp name="f0" type="grid" count="2 2 1" spacing="0.1 0.1 0.1"
+                pos="2 0 0.5" dim="2">
+        <edge equality="true"/>
+        <contact solref="0.008 1" solimp="0.0 0.9 0.01 0.5 2"/>
+      </flexcomp>
+      <flexcomp name="f1" type="grid" count="2 2 1" spacing="0.1 0.1 0.1"
+                pos="3 0 0.5" dim="2">
+        <edge equality="true"/>
+        <contact solref="-1000 -20" solimp="0.8 0.96 0.0 0.5 2"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+
+  std::array<char, 1024> error;
+  MjModelPtr m = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(m.get(), NotNull()) << error.data();
+  EXPECT_EQ(m->opt.solmix, mjSOLMIX_AVERAGE);
+
+  const mjtNum tol = MjTol(1e-12, 1e-5);
+  int condim = 0;
+  mjtNum solref[mjNREF], solimp[mjNIMP], friction[5], adhesion = 0;
+
+  // AVERAGE (default): arithmetic mean for standard solref and solimp
+  mj_contactParam(m.get(), &condim, solref, solimp, friction, &adhesion, 0, 1,
+                  -1, -1);
+  EXPECT_NEAR(solref[0], 0.012, tol);
+  EXPECT_NEAR(solref[1], 0.75, tol);
+  EXPECT_NEAR(solimp[0], 0.7, tol);
+  EXPECT_NEAR(solimp[1], 0.875, tol);
+  EXPECT_NEAR(solimp[2], 0.003, tol);
+  EXPECT_NEAR(solimp[3], 0.4, tol);
+  EXPECT_NEAR(solimp[4], 3.0, tol);
+
+  // SERIES: standard + standard stays in standard format with harmonic k
+  // and strain-energy-weighted zeta
+  m->opt.solmix = mjSOLMIX_SERIES;
+  mj_contactParam(m.get(), &condim, solref, solimp, friction, &adhesion, 0, 1,
+                  -1, -1);
+  const mjtNum c0 = (0.02 * 1.0) * (0.02 * 1.0);
+  const mjtNum c1 = (0.004 * 0.5) * (0.004 * 0.5);
+  const mjtNum expected_zeta = (c0 * 1.0 + c1 * 0.5) / (c0 + c1);
+  const mjtNum expected_tc = mju_sqrt(0.5 * (c0 + c1)) / expected_zeta;
+  EXPECT_NEAR(solref[0], expected_tc, tol);
+  EXPECT_NEAR(solref[1], expected_zeta, tol);
+  EXPECT_NEAR(solimp[0], 2 * 0.9 * 0.5 / (0.9 + 0.5), tol);
+  EXPECT_NEAR(solimp[1], 2 * 0.95 * 0.8 / (0.95 + 0.8), tol);
+  EXPECT_NEAR(solimp[2], 0.003, tol);
+  EXPECT_NEAR(solimp[3], 0.4, tol);
+  EXPECT_NEAR(solimp[4], 3.0, tol);
+
+  // Symmetry: swapping geoms produces identical solref and solimp
+  mjtNum solref_swap[mjNREF], solimp_swap[mjNIMP];
+  mj_contactParam(m.get(), &condim, solref_swap, solimp_swap, friction,
+                  &adhesion, 1, 0, -1, -1);
+  for (int i = 0; i < mjNREF; ++i) {
+    EXPECT_NEAR(solref_swap[i], solref[i], tol);
+  }
+  for (int i = 0; i < mjNIMP; ++i) {
+    EXPECT_NEAR(solimp_swap[i], solimp[i], tol);
+  }
+
+  // Idempotence: identical geoms reproduce their own parameters
+  mj_contactParam(m.get(), &condim, solref, solimp, friction, &adhesion, 1, 1,
+                  -1, -1);
+  EXPECT_NEAR(solref[0], 0.004, tol);
+  EXPECT_NEAR(solref[1], 0.5, tol);
+  EXPECT_NEAR(solimp[0], 0.5, tol);
+  EXPECT_NEAR(solimp[1], 0.8, tol);
+
+  // Priority override still wins under SERIES
+  mj_contactParam(m.get(), &condim, solref, solimp, friction, &adhesion, 0, 2,
+                  -1, -1);
+  EXPECT_NEAR(solref[0], 0.01, tol);
+  EXPECT_NEAR(solref[1], 0.8, tol);
+  EXPECT_NEAR(solimp[0], 0.6, tol);
+  EXPECT_NEAR(solimp[1], 0.85, tol);
+
+  // Differentiability preservation on flex-geom and flex-flex:
+  // f0 has d0=0, width=0.01; f1 has d0=0.8, width=0 -> combined d0=0,
+  // width=0.005
+  mj_contactParam(m.get(), &condim, solref, solimp, friction, &adhesion, 0, -1,
+                  -1, 0);
+  EXPECT_EQ(solimp[0], 0);
+  EXPECT_NEAR(solimp[2], 0.0055, tol);
+  mj_contactParam(m.get(), &condim, solref, solimp, friction, &adhesion, -1, -1,
+                  0, 1);
+  EXPECT_EQ(solimp[0], 0);
+  EXPECT_NEAR(solimp[2], 0.005, tol);
+  EXPECT_LT(solref[0], 0);  // mixed standard + direct outputs direct (-k, -b)
+  EXPECT_LT(solref[1], 0);
+
+  // Direct + direct and standard + equivalent direct unification
+  m->geom_solref[0] = 0.02;
+  m->geom_solref[1] = 1.0;  // k=2500, b=100
+  m->geom_solref[2] = -2500.0;
+  m->geom_solref[3] = -100.0;  // equivalent direct
+  mj_contactParam(m.get(), &condim, solref, solimp, friction, &adhesion, 0, 1,
+                  -1, -1);
+  EXPECT_NEAR(solref[0], -2500.0, MjTol(1e-9, 1e-2));
+  EXPECT_NEAR(solref[1], -100.0, MjTol(1e-9, 1e-3));
+
+  // Bouncy direct ball (-1000, 0) on rigid damped floor (0.002, 1) -> low
+  // damping
+  m->geom_solref[0] = 0.002;
+  m->geom_solref[1] = 1.0;
+  m->geom_solref[2] = -1000.0;
+  m->geom_solref[3] = 0.0;
+  mj_contactParam(m.get(), &condim, solref, solimp, friction, &adhesion, 0, 1,
+                  -1, -1);
+  const mjtNum k_rigid = 1.0 / (0.002 * 0.002);
+  const mjtNum k_ball = 1000.0;
+  const mjtNum k_comb = 2 * k_rigid * k_ball / (k_rigid + k_ball);
+  const mjtNum z_comb = k_ball / (k_rigid + k_ball);
+  EXPECT_NEAR(solref[0], -k_comb, MjTol(1e-9, 1e-2));
+  EXPECT_NEAR(solref[1], -2 * mju_sqrt(k_comb) * z_comb, MjTol(1e-9, 1e-3));
+
+  // Pure-damper edge cases (k == 0)
+  m->geom_solref[0] = 0.0;
+  m->geom_solref[1] = -10.0;
+  m->geom_solref[2] = 0.0;
+  m->geom_solref[3] = -30.0;
+  mj_contactParam(m.get(), &condim, solref, solimp, friction, &adhesion, 0, 1,
+                  -1, -1);
+  EXPECT_EQ(solref[0], 0);
+  EXPECT_NEAR(solref[1], -15.0, tol);
+
+  m->geom_solref[2] = -1000.0;
+  m->geom_solref[3] = -20.0;
+  mj_contactParam(m.get(), &condim, solref, solimp, friction, &adhesion, 0, 1,
+                  -1, -1);
+  EXPECT_EQ(solref[0], 0);
+  EXPECT_NEAR(solref[1], -10.0, tol);
+
+  // Out-of-range runtime solmix falls back cleanly to AVERAGE
+  m->geom_solref[0] = 0.02;
+  m->geom_solref[1] = 1.0;
+  m->geom_solref[2] = 0.004;
+  m->geom_solref[3] = 0.5;
+  m->opt.solmix = 99;
+  mj_contactParam(m.get(), &condim, solref, solimp, friction, &adhesion, 0, 1,
+                  -1, -1);
+  EXPECT_NEAR(solref[0], 0.012, tol);
+  EXPECT_NEAR(solref[1], 0.75, tol);
+  EXPECT_NEAR(solimp[0], 0.7, tol);
+
+  // End-to-end contact impedance near contact onset (pos = -1e-7):
+  // d0=0 on ball vs default d0=0.9 on floor gives imp==mjMINIMP under SERIES
+  // vs 0.45 under AVERAGE.
+  static constexpr char onset_xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <geom type="plane" size="1 1 0.1" solimp="0.9 0.95 0 0.5 2"/>
+      <body pos="0 0 0.0999999">
+        <freejoint/>
+        <geom type="sphere" size="0.1" solimp="0 0.95 0.01 0.5 2"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  MjModelPtr mo = LoadModelFromString(onset_xml, error.data(), error.size());
+  ASSERT_THAT(mo.get(), NotNull()) << error.data();
+  MjDataPtr d_avg = MakeData(mo);
+  mj_forward(mo.get(), d_avg.get());
+  ASSERT_EQ(d_avg->ncon, 1);
+  ASSERT_GT(d_avg->nefc, 0);
+  EXPECT_NEAR(d_avg->efc_KBIP[2], 0.45, MjTol(1e-8, 1e-5));
+
+  mo->opt.solmix = mjSOLMIX_SERIES;
+  MjDataPtr d_ser = MakeData(mo);
+  mj_forward(mo.get(), d_ser.get());
+  ASSERT_EQ(d_ser->ncon, 1);
+  ASSERT_GT(d_ser->nefc, 0);
+  EXPECT_NEAR(d_ser->efc_KBIP[2], mjMINIMP, MjTol(1e-8, 1e-5));
+}
+
+// Verify con_diag reuse and mj_regularizeConstraint(flg_diag) never
+// double-scale efc_diagA across mj_forward, mj_forwardSkip, mj_step1/mj_step2,
+// mj_forward + mj_step2 (batch continuation), and mj_inverse / mj_inverseSkip.
+TEST_F(CoreConstraintTest, FlexContactDiagApproxSkipAndStep2) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option integrator="discrete" timestep="0.002"/>
+    <worldbody>
+      <geom type="plane" size="2 2 0.1"/>
+      <flexcomp name="pad" type="grid" count="2 2 2" spacing="0.1 0.1 0.1"
+                pos="0 0 0.045" dim="3" mass="1" radius="0.01" dof="trilinear"
+                cellcount="1 1 1">
+        <elasticity young="1e4" poisson="0.2" damping="1.0"/>
+        <contact selfcollide="none"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  MjModelPtr m = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(m.get(), NotNull()) << error.data();
+
+  for (int jac : {mjJAC_DENSE, mjJAC_SPARSE}) {
+    for (int diagexact : {0, 1}) {
+      m->opt.jacobian = jac;
+      if (diagexact) {
+        m->opt.enableflags |= mjENBL_DIAGEXACT;
+      } else {
+        m->opt.enableflags &= ~mjENBL_DIAGEXACT;
+      }
+
+      // Full forward vs skip re-entries from POS and VEL stages.
+      MjDataPtr d_fwd = MakeData(m);
+      mj_forward(m.get(), d_fwd.get());
+      ASSERT_GT(d_fwd->ncon, 0);
+      ASSERT_GT(d_fwd->nefc, 0);
+
+      MjDataPtr d_skip = MakeData(m);
+      mj_forward(m.get(), d_skip.get());
+      mj_forwardSkip(m.get(), d_skip.get(), mjSTAGE_POS, 0);
+      EXPECT_EQ(std::memcmp(d_fwd->efc_diagA, d_skip->efc_diagA,
+                            d_fwd->nefc * sizeof(mjtNum)),
+                0);
+      EXPECT_EQ(std::memcmp(d_fwd->efc_R, d_skip->efc_R,
+                            d_fwd->nefc * sizeof(mjtNum)),
+                0);
+      EXPECT_EQ(std::memcmp(d_fwd->qacc, d_skip->qacc, m->nv * sizeof(mjtNum)),
+                0);
+
+      mj_forwardSkip(m.get(), d_skip.get(), mjSTAGE_VEL, 0);
+      EXPECT_EQ(std::memcmp(d_fwd->efc_diagA, d_skip->efc_diagA,
+                            d_fwd->nefc * sizeof(mjtNum)),
+                0);
+      EXPECT_EQ(std::memcmp(d_fwd->qacc, d_skip->qacc, m->nv * sizeof(mjtNum)),
+                0);
+
+      // mj_step vs mj_step1 + mj_step2 vs mj_forward + mj_step2.
+      MjDataPtr d_step = MakeData(m);
+      mj_step(m.get(), d_step.get());
+
+      MjDataPtr d_split = MakeData(m);
+      mj_step1(m.get(), d_split.get());
+      mj_step2(m.get(), d_split.get());
+      EXPECT_EQ(
+          std::memcmp(d_step->qpos, d_split->qpos, m->nq * sizeof(mjtNum)), 0);
+      EXPECT_EQ(
+          std::memcmp(d_step->qvel, d_split->qvel, m->nv * sizeof(mjtNum)), 0);
+
+      MjDataPtr d_cont = MakeData(m);
+      mj_forward(m.get(), d_cont.get());
+      mj_step2(m.get(), d_cont.get());
+      EXPECT_EQ(std::memcmp(d_step->qpos, d_cont->qpos, m->nq * sizeof(mjtNum)),
+                0);
+      EXPECT_EQ(std::memcmp(d_step->qvel, d_cont->qvel, m->nv * sizeof(mjtNum)),
+                0);
+
+      // mj_inverse vs mj_inverseSkip(mjSTAGE_VEL).
+      MjDataPtr d_inv = MakeData(m);
+      mju_copy(d_inv->qacc, d_fwd->qacc, m->nv);
+      mj_inverse(m.get(), d_inv.get());
+
+      MjDataPtr d_inv_skip = MakeData(m);
+      mju_copy(d_inv_skip->qacc, d_fwd->qacc, m->nv);
+      mj_inverse(m.get(), d_inv_skip.get());
+      mj_inverseSkip(m.get(), d_inv_skip.get(), mjSTAGE_VEL, 0);
+      EXPECT_EQ(std::memcmp(d_inv->efc_diagA, d_inv_skip->efc_diagA,
+                            d_inv->nefc * sizeof(mjtNum)),
+                0);
+      EXPECT_EQ(std::memcmp(d_inv->qfrc_inverse, d_inv_skip->qfrc_inverse,
+                            m->nv * sizeof(mjtNum)),
+                0);
+    }
+  }
+}
+
+// Verify mjEQ_FLEXSTRAIN fast path (distinct simple 3-DOF slider bodies, both
+// identity and rotated slide frames, 3D volume and 2D shell) matches the
+// general cell_pos_and_jac / cell_strain_jacobian path in sparse and dense
+// mode.
+TEST_F(CoreConstraintTest, FlexStrainFastPathMatchesGeneral) {
+  static constexpr const char* kXmls[] = {
+      // 3D trilinear volume, identity node frames (all_eye == 1)
+      R"(
+      <mujoco>
+        <option jacobian="sparse"/>
+        <worldbody>
+          <flexcomp name="vol_eye" type="grid" count="2 2 2" spacing="0.1 0.1 0.1"
+                    dim="3" dof="trilinear" mass="1">
+            <edge equality="strain" solref="0.001 1"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      )",
+      // 3D trilinear volume, rotated node frames (all_eye == 0)
+      R"(
+      <mujoco>
+        <option jacobian="sparse"/>
+        <worldbody>
+          <flexcomp name="vol_rot" type="grid" count="2 2 2" spacing="0.1 0.1 0.1"
+                    euler="90 30 0" dim="3" dof="trilinear" mass="1">
+            <edge equality="strain" solref="0.001 1"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      )",
+      // 2D trilinear shell, rotated node frames (order == 1 face tangents)
+      R"(
+      <mujoco>
+        <option jacobian="sparse"/>
+        <worldbody>
+          <flexcomp name="shell_rot" type="grid" count="2 2 2"
+                    spacing="0.1 0.1 0.1" euler="45 90 0" dim="3"
+                    dof="trilinear" mass="1">
+            <edge equality="strain" solref="0.001 1"/>
+            <elasticity young="1e3" poisson="0.25" elastic2d="bend"
+                        thickness="0.02"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      )",
+  };
+
+  for (const char* xml : kXmls) {
+    for (int jac : {mjJAC_SPARSE, mjJAC_DENSE}) {
+      std::array<char, 1024> error;
+      MjModelPtr m_fast = LoadModelFromString(xml, error.data(), error.size());
+      ASSERT_THAT(m_fast.get(), NotNull()) << error.data();
+      MjModelPtr m_gen = LoadModelFromString(xml, error.data(), error.size());
+      ASSERT_THAT(m_gen.get(), NotNull()) << error.data();
+
+      m_fast->opt.jacobian = jac;
+      m_gen->opt.jacobian = jac;
+      for (int b = 1; b < m_gen->nbody; b++) {
+        m_gen->body_simple[b] = 0;
+      }
+
+      MjDataPtr d_fast = MakeData(m_fast);
+      MjDataPtr d_gen = MakeData(m_gen);
+      for (int i = 0; i < m_fast->nq; i++) {
+        mjtNum delta = 0.01 * (mju_Halton(i + 1, 2) - 0.5);
+        d_fast->qpos[i] += delta;
+        d_gen->qpos[i] += delta;
+      }
+
+      mj_forward(m_fast.get(), d_fast.get());
+      mj_forward(m_gen.get(), d_gen.get());
+      ASSERT_GT(d_fast->nefc, 0);
+      ASSERT_EQ(d_fast->nefc, d_gen->nefc);
+
+      int nv = m_fast->nv;
+      int nefc = d_fast->nefc;
+      for (int r = 0; r < nefc; r++) {
+        EXPECT_NEAR(d_fast->efc_pos[r], d_gen->efc_pos[r], MjTol(1e-13, 1e-6))
+            << "row " << r;
+      }
+
+      // Compare full Jacobian matrix (reconstructed from sparse or dense).
+      std::vector<mjtNum> J_fast(nefc * nv, 0), J_gen(nefc * nv, 0);
+      if (jac == mjJAC_SPARSE) {
+        for (int r = 0; r < nefc; r++) {
+          EXPECT_EQ(d_fast->efc_J_rownnz[r], d_gen->efc_J_rownnz[r]);
+          for (int k = 0; k < d_fast->efc_J_rownnz[r]; k++) {
+            int adr = d_fast->efc_J_rowadr[r] + k;
+            J_fast[r * nv + d_fast->efc_J_colind[adr]] = d_fast->efc_J[adr];
+          }
+          for (int k = 0; k < d_gen->efc_J_rownnz[r]; k++) {
+            int adr = d_gen->efc_J_rowadr[r] + k;
+            J_gen[r * nv + d_gen->efc_J_colind[adr]] = d_gen->efc_J[adr];
+          }
+        }
+      } else {
+        mju_copy(J_fast.data(), d_fast->efc_J, nefc * nv);
+        mju_copy(J_gen.data(), d_gen->efc_J, nefc * nv);
+      }
+      for (int i = 0; i < nefc * nv; i++) {
+        EXPECT_NEAR(J_fast[i], J_gen[i], MjTol(1e-13, 1e-6)) << "idx " << i;
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace mujoco

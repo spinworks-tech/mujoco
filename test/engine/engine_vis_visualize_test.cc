@@ -12,9 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "src/engine/engine_vis_visualize.h"
+
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -22,6 +25,7 @@
 #include <gtest/gtest.h>
 #include <mujoco/mjvisualize.h>
 #include <mujoco/mujoco.h>
+#include "src/engine/engine_vis_visualize.h"
 #include "test/fixture.h"
 
 namespace mujoco {
@@ -151,6 +155,67 @@ TEST_F(MjvSceneTest, PrincipalPointFrustumSign) {
 
   EXPECT_FLOAT_EQ(top, half - offset);
   EXPECT_FLOAT_EQ(bottom, -(half + offset));
+
+  FreeSceneObjects();
+}
+
+TEST_F(MjvSceneTest, CameraDistortion) {
+  constexpr char xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <camera name="pinhole"/>
+      <camera name="fisheye" projection="fisheye"
+              distortion="0.1 -0.02 0.003 -0.0004"/>
+    </worldbody>
+  </mujoco>
+  )";
+
+  MjModelPtr model = LoadModelFromString(xml);
+  ASSERT_THAT(model.get(), NotNull());
+  MjDataPtr data = MakeData(model);
+  mj_forward(model.get(), data.get());
+  InitSceneObjects(model.get());
+
+  // the free camera is perspective with no distortion
+  mjv_updateCamera(model.get(), data.get(), &cam_, &scn_);
+  EXPECT_EQ(scn_.camera[0].projection, mjPROJ_PERSPECTIVE);
+
+  // a fixed fisheye camera passes projection and coefficients to both views
+  cam_.type = mjCAMERA_FIXED;
+  cam_.fixedcamid = 1;
+  mjv_updateCamera(model.get(), data.get(), &cam_, &scn_);
+  const float expected[4] = {0.1, -0.02, 0.003, -0.0004};
+  for (int view = 0; view < 2; ++view) {
+    EXPECT_EQ(scn_.camera[view].orthographic, 0);
+    EXPECT_EQ(scn_.camera[view].projection, mjPROJ_FISHEYE);
+    for (int i = 0; i < 4; ++i) {
+      EXPECT_FLOAT_EQ(scn_.camera[view].distortion[i], expected[i]);
+    }
+    for (int i = 4; i < mjNDISTCOEF; ++i) {
+      EXPECT_EQ(scn_.camera[view].distortion[i], 0);
+    }
+  }
+
+  // which mjv_averageCamera and mjv_camera2GLCamera preserve
+  mjvGLCamera average = mjv_averageCamera(scn_.camera, scn_.camera + 1);
+  EXPECT_EQ(average.projection, mjPROJ_FISHEYE);
+  EXPECT_FLOAT_EQ(average.distortion[3], expected[3]);
+  mjvGLCamera gl = mjv_camera2GLCamera(model.get(), data.get(), &cam_);
+  EXPECT_EQ(gl.projection, mjPROJ_FISHEYE);
+  EXPECT_FLOAT_EQ(gl.distortion[0], expected[0]);
+
+  // runtime changes to the model are picked up
+  model->cam_distortion[mjNDISTCOEF + 0] = 0.5;
+  mjv_updateCamera(model.get(), data.get(), &cam_, &scn_);
+  EXPECT_FLOAT_EQ(scn_.camera[0].distortion[0], 0.5);
+
+  // a fixed pinhole camera resets projection and clears distortion
+  cam_.fixedcamid = 0;
+  mjv_updateCamera(model.get(), data.get(), &cam_, &scn_);
+  EXPECT_EQ(scn_.camera[0].projection, mjPROJ_PERSPECTIVE);
+  EXPECT_EQ(scn_.camera[0].distortion[0], 0);
+  gl = mjv_camera2GLCamera(model.get(), data.get(), &cam_);
+  EXPECT_EQ(gl.projection, mjPROJ_PERSPECTIVE);
 
   FreeSceneObjects();
 }
@@ -349,6 +414,290 @@ TEST_F(MjvSceneTest, TendonWrapGeodesicLength) {
   }
 
   FreeSceneObjects();
+}
+
+// all turns of a tendon wound around a spool are drawn
+TEST_F(MjvSceneTest, SpoolTurns) {
+  constexpr char kSpoolXml[] = R"(
+  <mujoco>
+    <worldbody>
+      <body name="drum">
+        <joint name="drum" axis="0 1 0"/>
+        <geom name="drum" type="cylinder" size=".1 .2" zaxis="0 1 0"/>
+        <site name="anchor" pos="0 -.1 .1"/>
+      </body>
+      <geom name="post" type="cylinder" size=".05 .2" pos=".5 0 0"
+        zaxis="0 1 0"/>
+      <site name="side" pos=".45 0 -.2"/>
+      <site name="load" pos=".5 .1 .3"/>
+      <site name="end" pos="1 0 .3"/>
+    </worldbody>
+    <tendon>
+      <spatial name="rope">
+        <site site="anchor"/>
+        <geom geom="drum" turns="5"/>
+        <site site="load"/>
+      </spatial>
+      <spatial name="wrap">
+        <site site="load"/>
+        <geom geom="post" sidesite="side"/>
+        <site site="end"/>
+      </spatial>
+    </tendon>
+    <actuator>
+      <motor tendon="rope"/>
+    </actuator>
+  </mujoco>
+  )";
+
+  MjModelPtr model = LoadModelFromString(kSpoolXml);
+  ASSERT_THAT(model.get(), NotNull());
+  MjDataPtr data = MakeData(model);
+  mjModel* m = model.get();
+  mjData* d = data.get();
+  InitSceneObjects(m);
+  int drum = mj_name2id(m, mjOBJ_GEOM, "drum");
+  mjtNum radius = m->geom_size[3 * drum];
+  mjtNum pts[3 * mjMAXSPOOL];
+
+  // 5 turns, half a turn, 40 turns, and wound the other way
+  for (mjtNum q : {0.0, -28.0, 220.0, -60.0}) {
+    d->qpos[0] = q;
+    mj_forward(m, d);
+    EXPECT_EQ(d->ten_wrapnum[0], 4);
+    EXPECT_EQ(d->ten_wrapnum[1], 4);
+
+    // the points along the turns are on the cylinder, and the polyline through
+    // them has the length of the wrap, unless turns are left out
+    int npts = mjv_spool(m, d, 0, 1, pts, mjMAXSPOOL);
+    EXPECT_GT(npts, 2);
+    EXPECT_LE(npts, mjMAXSPOOL);
+    mjtNum length = 0;
+    for (int k = 0; k < npts; k++) {
+      mjtNum vec[3], local[3];
+      mju_sub3(vec, pts + 3 * k, d->geom_xpos + 3 * drum);
+      mju_mulMatTVec3(local, d->geom_xmat + 9 * drum, vec);
+      EXPECT_NEAR(mju_sqrt(local[0] * local[0] + local[1] * local[1]), radius,
+                  MjTol(1e-15, 1e-6));
+      if (k) length += mju_dist3(pts + 3 * k, pts + 3 * k - 3);
+    }
+    mjtNum wrap =
+        d->ten_length[0] - mju_dist3(d->wrap_xpos + 6, d->wrap_xpos + 9);
+    if (wrap < 30 * 2 * mjPI * radius) {
+      EXPECT_NEAR(length, wrap, 0.01 * wrap) << "hinge angle " << q;
+    } else {
+      EXPECT_LT(length, wrap);
+      EXPECT_GT(length, 30 * 2 * mjPI * radius);
+    }
+
+    // the scene has a segment between each pair of these points, and the two
+    // straight segments on either side; so has the actuator of the tendon
+    mjv_updateScene(m, d, &opt_, &pert_, &cam_, mjCAT_ALL, &scn_);
+    int nsegment = 0, nactuator = 0;
+    for (int g = 0; g < scn_.ngeom; ++g) {
+      const mjvGeom* geom = scn_.geoms + g;
+      nsegment += geom->objtype == mjOBJ_TENDON && geom->objid == 0;
+      nactuator += geom->objtype == mjOBJ_ACTUATOR && geom->objid == 0;
+    }
+    EXPECT_EQ(nsegment, npts + 1);
+    EXPECT_EQ(nactuator, npts + 1);
+  }
+
+  // sweep between 22 and 32 stored turns: all turns fit and none are skipped
+  for (int s = 0; s <= 200; s++) {
+    d->qpos[0] = 2 * mjPI * (17 + 10.0 * s / 200);
+    mj_forward(m, d);
+    int npts = mjv_spool(m, d, 0, 1, pts, mjMAXSPOOL);
+    mjtNum length = 0;
+    for (int k = 1; k < npts; k++) {
+      length += mju_dist3(pts + 3 * k, pts + 3 * k - 3);
+    }
+    mjtNum wrap =
+        d->ten_length[0] - mju_dist3(d->wrap_xpos + 6, d->wrap_xpos + 9);
+    EXPECT_NEAR(length, wrap, 0.01 * wrap) << "step " << s;
+  }
+
+  // not the wrap points of a spool: no points
+  EXPECT_EQ(mjv_spool(m, d, 0, 0, pts, mjMAXSPOOL), 0);
+  EXPECT_EQ(mjv_spool(m, d, 0, 2, pts, mjMAXSPOOL), 0);
+  EXPECT_EQ(mjv_spool(m, d, 0, 3, pts, mjMAXSPOOL), 0);
+  EXPECT_EQ(mjv_spool(m, d, 1, d->ten_wrapadr[1] + 1, pts, mjMAXSPOOL), 0);
+
+  FreeSceneObjects();
+}
+
+// all turns of a tendon wound around a spool and passing over an idler are
+// drawn: the turns grow with the hinge angle as the length of the tendon
+TEST_F(MjvSceneTest, SpoolIdlerTurns) {
+  constexpr char kSpoolIdlerXml[] = R"(
+  <mujoco>
+    <worldbody>
+      <body name="drum">
+        <joint name="drum" axis="0 1 0"/>
+        <geom name="drum" type="cylinder" size=".1 .2" zaxis="0 1 0"/>
+        <site name="anchor" pos="0 -.1 .1"/>
+      </body>
+      <geom name="post" type="cylinder" size=".05 .2" pos=".5 0 .3"
+        zaxis="0 1 0"/>
+      <site name="side" pos=".5 0 .4"/>
+      <site name="end" pos="1 .1 0"/>
+    </worldbody>
+    <tendon>
+      <spatial name="rope">
+        <site site="anchor"/>
+        <geom geom="drum" turns="5"/>
+        <geom geom="post" sidesite="side"/>
+        <site site="end"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+
+  MjModelPtr model = LoadModelFromString(kSpoolIdlerXml);
+  ASSERT_THAT(model.get(), NotNull());
+  MjDataPtr data = MakeData(model);
+  mjModel* m = model.get();
+  mjData* d = data.get();
+  InitSceneObjects(m);
+  int drum = mj_name2id(m, mjOBJ_GEOM, "drum");
+  mjtNum radius = m->geom_size[3 * drum];
+  mjtNum pts[3 * mjMAXSPOOL];
+
+  // the points along the turns are on the cylinder, and the length of the
+  // polyline through them changes as the length of the tendon
+  mjtNum length0 = 0, ten_length0 = 0;
+  for (mjtNum q : {0.0, -20.0, 40.0}) {
+    d->qpos[0] = q;
+    mj_forward(m, d);
+    ASSERT_EQ(d->ten_wrapnum[0], 6);
+    int npts = mjv_spool(m, d, 0, 1, pts, mjMAXSPOOL);
+    EXPECT_GT(npts, 2);
+    EXPECT_LE(npts, mjMAXSPOOL);
+    mjtNum length = 0;
+    for (int k = 0; k < npts; k++) {
+      mjtNum vec[3], local[3];
+      mju_sub3(vec, pts + 3 * k, d->geom_xpos + 3 * drum);
+      mju_mulMatTVec3(local, d->geom_xmat + 9 * drum, vec);
+      EXPECT_NEAR(mju_sqrt(local[0] * local[0] + local[1] * local[1]), radius,
+                  MjTol(1e-15, 1e-6));
+      if (k) length += mju_dist3(pts + 3 * k, pts + 3 * k - 3);
+    }
+    if (q == 0) {
+      length0 = length;
+      ten_length0 = d->ten_length[0];
+      EXPECT_NEAR(length, 5 * 2 * mjPI * radius, 2 * mjPI * radius);
+    } else {
+      mjtNum change = d->ten_length[0] - ten_length0;
+      EXPECT_NEAR(length - length0, change, 0.01 * mju_abs(change))
+          << "hinge angle " << q;
+    }
+
+    // the scene has a segment between each pair of these points
+    mjv_updateScene(m, d, &opt_, &pert_, &cam_, mjCAT_ALL, &scn_);
+    int nsegment = 0;
+    for (int g = 0; g < scn_.ngeom; ++g) {
+      const mjvGeom* geom = scn_.geoms + g;
+      nsegment += geom->objtype == mjOBJ_TENDON && geom->objid == 0;
+    }
+    EXPECT_GT(nsegment, npts);
+  }
+
+  // not the wrap points of the spool: no points
+  EXPECT_EQ(mjv_spool(m, d, 0, 0, pts, mjMAXSPOOL), 0);
+  EXPECT_EQ(mjv_spool(m, d, 0, 3, pts, mjMAXSPOOL), 0);
+
+  FreeSceneObjects();
+}
+
+// small and degenerate buffers passed to mjv_spool must not write out of bounds
+// or flip the sign of the winding arc
+TEST_F(MjvSceneTest, SpoolSmallBuffer) {
+  constexpr char kXml[] = R"(
+  <mujoco>
+    <worldbody>
+      <body name="drum">
+        <joint name="drum" axis="0 1 0"/>
+        <geom name="drum" type="cylinder" size=".1 .2" zaxis="0 1 0"/>
+        <site name="anchor" pos="0 -.1 .1"/>
+      </body>
+      <site name="end" pos=".5 0 0"/>
+    </worldbody>
+    <tendon>
+      <spatial name="rope">
+        <site site="anchor"/>
+        <geom geom="drum" turns="5"/>
+        <site site="end"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+
+  MjModelPtr model = LoadModelFromString(kXml);
+  ASSERT_THAT(model.get(), NotNull());
+  MjDataPtr data = MakeData(model);
+  mjModel* m = model.get();
+  mjData* d = data.get();
+  int drum = mj_name2id(m, mjOBJ_GEOM, "drum");
+  mjtNum radius = m->geom_size[3 * drum];
+
+  auto signed_sweep = [&](const mjtNum* pts, int n) {
+    mjtNum sweep = 0;
+    for (int k = 1; k < n; ++k) {
+      mjtNum v0[3], v1[3], l0[3], l1[3];
+      mju_sub3(v0, pts + 3 * (k - 1), d->geom_xpos + 3 * drum);
+      mju_sub3(v1, pts + 3 * k, d->geom_xpos + 3 * drum);
+      mju_mulMatTVec3(l0, d->geom_xmat + 9 * drum, v0);
+      mju_mulMatTVec3(l1, d->geom_xmat + 9 * drum, v1);
+      mjtNum cross = l0[0] * l1[1] - l0[1] * l1[0];
+      mjtNum dot = l0[0] * l1[0] + l0[1] * l1[1];
+      sweep += mju_atan2(cross, dot);
+    }
+    return sweep;
+  };
+
+  // null buffer and npts < 2 return 0 without writing out of bounds
+  mj_forward(m, d);
+  EXPECT_EQ(mjv_spool(m, d, 0, 1, nullptr, mjMAXSPOOL), 0);
+  for (int nbuf : {-2, -1, 0, 1}) {
+    std::vector<mjtNum> buf(nbuf > 0 ? 3 * nbuf : 1, 0);
+    EXPECT_EQ(mjv_spool(m, d, 0, 1, buf.data(), nbuf), 0) << "nbuf=" << nbuf;
+  }
+
+  // multi-turn, fractional-turn, and opposite-sign windings with npts < 17
+  for (mjtNum q : {0.0, -26.0, -60.0}) {
+    d->qpos[0] = q;
+    mj_forward(m, d);
+    ASSERT_EQ(d->ten_wrapnum[0], 4);
+    mjtNum pts_ref[3 * mjMAXSPOOL];
+    int n_ref = mjv_spool(m, d, 0, 1, pts_ref, mjMAXSPOOL);
+    ASSERT_GT(n_ref, 2);
+    mjtNum ref_sweep = signed_sweep(pts_ref, n_ref);
+
+    for (int nbuf : {2, 3, 4, 6, 10, 16, 17}) {
+      std::vector<mjtNum> buf(3 * nbuf, 0);
+      int n = mjv_spool(m, d, 0, 1, buf.data(), nbuf);
+      EXPECT_GE(n, 2) << "q=" << q << " nbuf=" << nbuf;
+      EXPECT_LE(n, nbuf) << "q=" << q << " nbuf=" << nbuf;
+      for (int k = 0; k < n; ++k) {
+        mjtNum v[3], loc[3];
+        mju_sub3(v, buf.data() + 3 * k, d->geom_xpos + 3 * drum);
+        mju_mulMatTVec3(loc, d->geom_xmat + 9 * drum, v);
+        EXPECT_NEAR(mju_sqrt(loc[0] * loc[0] + loc[1] * loc[1]), radius,
+                    MjTol(1e-14, 1e-5))
+            << "q=" << q << " nbuf=" << nbuf << " k=" << k;
+      }
+      // for nbuf >= 3 at these fractional-turn angles, at least one interior
+      // point must be emitted and its winding sign must match ref
+      if (nbuf >= 3) {
+        EXPECT_GE(n, 3) << "q=" << q << " nbuf=" << nbuf;
+        if (n >= 3) {
+          mjtNum sw = signed_sweep(buf.data(), n);
+          EXPECT_GT(sw * ref_sweep, 0) << "q=" << q << " nbuf=" << nbuf
+                                       << " ref=" << ref_sweep << " sw=" << sw;
+        }
+      }
+    }
+  }
 }
 
 TEST_F(MjvSceneTest, FlexDim2FlatskinNormalsPointOutward) {
@@ -743,6 +1092,264 @@ TEST_F(MjvSceneTest, CatenaryTendonLabelsOnlyFirstSegment) {
   }
   EXPECT_GT(tendon_geoms, 1);
   EXPECT_EQ(labeled_geoms, 1);
+  FreeSceneObjects();
+}
+
+TEST_F(MjvSceneTest, CatenaryDampedCable) {
+  static constexpr char kXml[] = R"(
+  <mujoco>
+    <worldbody>
+      <site name="s0" pos="0 0 1"/>
+      <site name="s1" pos="1 0 1"/>
+    </worldbody>
+    <tendon>
+      <!-- 0: damped cable -> catenary -->
+      <spatial stiffness="100" damping="5" springlength="0 2.0">
+        <site site="s0"/>
+        <site site="s1"/>
+      </spatial>
+      <!-- 1: polynomial-damped cable -> catenary -->
+      <spatial stiffness="100" damping="0 5 1" springlength="0 2.0">
+        <site site="s0"/>
+        <site site="s1"/>
+      </spatial>
+      <!-- 2: limited tendon with slack damping (not a cable) -> straight -->
+      <spatial limited="true" range="0 2.0" damping="5">
+        <site site="s0"/>
+        <site site="s1"/>
+      </spatial>
+      <!-- 3: limited undamped tendon -> catenary -->
+      <spatial limited="true" range="0 2.0">
+        <site site="s0"/>
+        <site site="s1"/>
+      </spatial>
+      <!-- 4: damped spatial tendon with springlength 0 0 -> straight -->
+      <spatial stiffness="100" damping="5" springlength="0 0">
+        <site site="s0"/>
+        <site site="s1"/>
+      </spatial>
+      <!-- 5: zero-stiffness damped cable with range limit -> catenary -->
+      <spatial limited="true" range="0 2.0" damping="5" springlength="0 2.0">
+        <site site="s0"/>
+        <site site="s1"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+
+  // tendon 5 has damping without stiffness, which has no effect
+  mock_warning_handler.ExpectWarnings("zero stiffness");
+  MjModelPtr model = LoadModelFromString(kXml);
+  ASSERT_THAT(model.get(), NotNull());
+  MjDataPtr data = MakeData(model);
+  mj_forward(model.get(), data.get());
+
+  InitSceneObjects(model.get());
+  mjv_defaultOption(&opt_);
+  mjv_updateScene(model.get(), data.get(), &opt_, &pert_, &cam_, mjCAT_ALL,
+                  &scn_);
+
+  int counts[6] = {0};
+  for (int i = 0; i < scn_.ngeom; ++i) {
+    const mjvGeom& geom = scn_.geoms[i];
+    if (geom.objtype == mjOBJ_TENDON && geom.objid >= 0 && geom.objid < 6) {
+      counts[geom.objid]++;
+    }
+  }
+  EXPECT_GT(counts[0], 1);
+  EXPECT_GT(counts[1], 1);
+  EXPECT_EQ(counts[2], 1);
+  EXPECT_GT(counts[3], 1);
+  EXPECT_EQ(counts[4], 1);
+  EXPECT_GT(counts[5], 1);
+  FreeSceneObjects();
+}
+
+TEST_F(MjvSceneTest, CatenaryTautCableFinite) {
+  static constexpr char kXml[] = R"(
+  <mujoco>
+    <worldbody>
+      <site name="s0" pos="0 0 1"/>
+      <body pos="1 0 1">
+        <joint type="slide" axis="1 0 0"/>
+        <geom size=".05"/>
+        <site name="horiz"/>
+      </body>
+      <body pos="0.6 0 1.8">
+        <joint type="slide" axis="0.6 0 0.8"/>
+        <geom size=".05"/>
+        <site name="incl"/>
+      </body>
+      <body pos="0 0 2">
+        <joint type="slide" axis="0 0 1"/>
+        <geom size=".05"/>
+        <site name="vert"/>
+      </body>
+      <body pos="1e-8 0 2">
+        <joint type="slide" axis="0 0 1"/>
+        <geom size=".05"/>
+        <site name="nearvert"/>
+      </body>
+    </worldbody>
+    <tendon>
+      <!-- 0: horizontal damped cable -->
+      <spatial stiffness="100" damping="5" springlength="0 1.0">
+        <site site="s0"/>
+        <site site="horiz"/>
+      </spatial>
+      <!-- 1: inclined damped cable -->
+      <spatial stiffness="100" damping="5" springlength="0 1.0">
+        <site site="s0"/>
+        <site site="incl"/>
+      </spatial>
+      <!-- 2: vertical damped cable (h = 0) -->
+      <spatial stiffness="100" damping="5" springlength="0 1.0">
+        <site site="s0"/>
+        <site site="vert"/>
+      </spatial>
+      <!-- 3: near-vertical damped cable (h -> 0) -->
+      <spatial stiffness="100" damping="5" springlength="0 1.0">
+        <site site="s0"/>
+        <site site="nearvert"/>
+      </spatial>
+      <!-- 4: horizontal undamped cable -->
+      <spatial stiffness="100" springlength="0 1.0">
+        <site site="s0"/>
+        <site site="horiz"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+
+  MjModelPtr model = LoadModelFromString(kXml);
+  ASSERT_THAT(model.get(), NotNull());
+  MjDataPtr data = MakeData(model);
+  InitSceneObjects(model.get());
+  mjv_defaultOption(&opt_);
+
+  const mjtNum eps = std::numeric_limits<mjtNum>::epsilon();
+  const mjtNum offsets[] = {
+      -0.1,     -1e-4,    -1e-6, -1000 * eps, -100 * eps, -10 * eps,
+      -2 * eps, -1 * eps, 0,     1 * eps,     2 * eps,
+  };
+  for (mjtNum dq : offsets) {
+    for (int j = 0; j < model->nq; ++j) {
+      data->qpos[j] = dq;
+    }
+    mj_forward(model.get(), data.get());
+    mjv_updateScene(model.get(), data.get(), &opt_, &pert_, &cam_, mjCAT_ALL,
+                    &scn_);
+
+    int counts[5] = {0};
+    for (int i = 0; i < scn_.ngeom; ++i) {
+      const mjvGeom& geom = scn_.geoms[i];
+      if (geom.objtype != mjOBJ_TENDON) {
+        continue;
+      }
+      ASSERT_GE(geom.objid, 0);
+      ASSERT_LT(geom.objid, 5);
+      counts[geom.objid]++;
+      for (int k = 0; k < 3; ++k) {
+        EXPECT_TRUE(std::isfinite(geom.pos[k]))
+            << "dq=" << dq << " tendon=" << geom.objid << " pos[" << k << "]";
+        EXPECT_TRUE(std::isfinite(geom.size[k]))
+            << "dq=" << dq << " tendon=" << geom.objid << " size[" << k << "]";
+      }
+      for (int k = 0; k < 9; ++k) {
+        EXPECT_TRUE(std::isfinite(geom.mat[k]))
+            << "dq=" << dq << " tendon=" << geom.objid << " mat[" << k << "]";
+      }
+    }
+    for (int t = 0; t < 5; ++t) {
+      EXPECT_GE(counts[t], 1) << "dq=" << dq << " tendon=" << t;
+      if (dq >= 0) {
+        EXPECT_EQ(counts[t], 1) << "dq=" << dq << " tendon=" << t;
+      } else if (dq == mjtNum(-0.1)) {
+        EXPECT_GT(counts[t], 1) << "dq=" << dq << " tendon=" << t;
+      }
+    }
+  }
+  FreeSceneObjects();
+}
+
+TEST_F(MjvSceneTest, CatenaryBufferBounds) {
+  static constexpr char kXml[] = R"(
+  <mujoco>
+    <worldbody>
+      <site name="s0" pos="0 0 1"/>
+      <site name="sh" pos="1 0 1"/>
+      <site name="sv" pos="0 0 2"/>
+    </worldbody>
+    <tendon>
+      <spatial stiffness="100" damping="5" springlength="0 2.0">
+        <site site="s0"/>
+        <site site="sh"/>
+      </spatial>
+      <spatial stiffness="100" damping="5" springlength="0 2.0">
+        <site site="s0"/>
+        <site site="sv"/>
+      </spatial>
+      <spatial stiffness="100" springlength="0 2.0">
+        <site site="s0"/>
+        <site site="sh"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+
+  MjModelPtr model = LoadModelFromString(kXml);
+  ASSERT_THAT(model.get(), NotNull());
+  MjDataPtr data = MakeData(model);
+  mj_forward(model.get(), data.get());
+  InitSceneObjects(model.get());
+  mjv_defaultOption(&opt_);
+
+  // mjv_updateScene with small/negative numslices (e.g. mutated in memory)
+  for (int slices : {-1, -2, 0, 1}) {
+    model->vis.quality.numslices = slices;
+    mjv_updateScene(model.get(), data.get(), &opt_, &pert_, &cam_, mjCAT_ALL,
+                    &scn_);
+    for (int i = 0; i < scn_.ngeom; ++i) {
+      const mjvGeom& geom = scn_.geoms[i];
+      if (geom.objtype != mjOBJ_TENDON) {
+        continue;
+      }
+      for (int k = 0; k < 3; ++k) {
+        EXPECT_TRUE(std::isfinite(geom.pos[k]));
+        EXPECT_TRUE(std::isfinite(geom.size[k]));
+      }
+    }
+  }
+
+  // direct mjv_catenary calls with exact-size heap buffers (checked by ASan)
+  const mjtNum x0[3] = {0, 0, 1};
+  const mjtNum xh[3] = {1, 0, 1};
+  const mjtNum xv[3] = {0, 0, 2};
+  const mjtNum grav[3] = {0, 0, -9.81};
+
+  // null buffer returns 0 on every branch
+  EXPECT_EQ(mjv_catenary(x0, xh, grav, 1.0, nullptr, 10), 0);
+  EXPECT_EQ(mjv_catenary(x0, xv, grav, 2.0, nullptr, 10), 0);
+  EXPECT_EQ(mjv_catenary(x0, xh, grav, 2.0, nullptr, 10), 0);
+
+  // small/non-positive ncatenary must not write out of bounds
+  for (int n : {-2, -1, 0, 1, 2}) {
+    std::vector<mjtNum> buf(n > 0 ? 3 * n : 1, 0);
+    mjtNum* ptr = buf.data();
+    // taut (dist == length, needs >= 2)
+    int n_taut = mjv_catenary(x0, xh, grav, 1.0, ptr, n);
+    EXPECT_EQ(n_taut, n >= 2 ? 2 : 0) << "n=" << n;
+    // near-taut degenerate fallback (needs >= 2)
+    int n_deg = mjv_catenary(x0, xh, grav, 1.0 + 1e-12, ptr, n);
+    EXPECT_EQ(n_deg, n >= 2 ? 2 : 0) << "n=" << n;
+    // vertical hanging-bead branch (needs >= 3)
+    int n_bead = mjv_catenary(x0, xv, grav, 2.0, ptr, n);
+    EXPECT_EQ(n_bead, n >= 3 ? 3 : 0) << "n=" << n;
+    // slack full catenary (needs >= 2)
+    int n_full = mjv_catenary(x0, xh, grav, 2.0, ptr, n);
+    EXPECT_EQ(n_full, n >= 2 ? n : 0) << "n=" << n;
+  }
+
   FreeSceneObjects();
 }
 

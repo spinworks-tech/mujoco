@@ -1145,6 +1145,7 @@ mjsFlex* mjs_makeFlex(mjsBody*     body,
 
   fcomp.def.spec.flex->flatskin  = flatskin;
   fcomp.def.spec.flex->elastic2d = elastic2d;
+  fcomp.gen_texcoord             = true;
 
   // pose
   if (pos) {
@@ -2527,6 +2528,7 @@ mjsElement* mjs_getWrapTarget(const mjsWrap* wrap) {
   switch (cwrap->Type()) {
     case mjWRAP_SPHERE:
     case mjWRAP_CYLINDER:
+    case mjWRAP_SPOOL:
       type = mjOBJ_GEOM;
       break;
     case mjWRAP_SITE:

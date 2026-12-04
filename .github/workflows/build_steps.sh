@@ -526,8 +526,12 @@ smoke_test_python_bindings() {
     [[ -f "${doc_dir}/skills/python/SKILL.md" ]]
     python -c "import mujoco; m = mujoco.MjModel.from_xml_string('<mujoco/>'); mujoco.mj_step(m, mujoco.MjData(m))"
     if _has_studio_platform build; then
-        echo "Smoke testing Studio Python modules..."
-        python -c "import mujoco._render_filament, mujoco.studio.window, mujoco.studio.ux, mujoco.studio.sim, mujoco.studio.native_viewer, mujoco.studio.web.headless_ui, mujoco.studio.web.state_payload"
+        echo "Smoke testing Studio and Filament Python modules..."
+        # Test Studio and Filament in separate processes so each verifies its
+        # own shared-library lookup (e.g. mujoco_filament.dll from studio/) and
+        # pybind11 type registration without relying on prior imports.
+        python -c "import mujoco.studio.window, mujoco.studio.ux, mujoco.studio.sim, mujoco.studio.native_viewer, mujoco.studio.web.headless_ui, mujoco.studio.web.state_payload"
+        python -c "import mujoco._render_filament, mujoco.mjrf, mujoco.rendering.filament"
     fi
 }
 
@@ -854,7 +858,7 @@ build_studio_platform_libs() {
     _configure_studio_host
     echo "Building the Studio platform libraries, assets and engine plugins..."
     cmake --build build_host -j"${NJOBS}" \
-        --target mujoco_studio_platform mujoco_studio_assets matc resgen cmgen actuator sensor sdf_plugin
+        --target mujoco_filament mujoco_studio_platform mujoco_studio_assets matc resgen cmgen actuator sensor sdf_plugin
 }
 
 
@@ -915,7 +919,7 @@ install_studio_platform() {
     #    the app, which the Python builds do not need and may not have built.
     local component
     for component in runtime dev Unspecified; do
-        cmake --install "${build_dir}" --prefix "${prefix}" --component "${component}"
+        cmake --install "${build_dir}" --config Release --prefix "${prefix}" --component "${component}"
     done
 
     # 2. Engine plugins (setup.py packages them from MUJOCO_PLUGIN_PATH).
@@ -929,7 +933,7 @@ install_studio_platform() {
     #    build looks each one up by name with find_library().
     mkdir -p "${prefix}/lib"
     find "${build_dir}" -path "${prefix}" -prune -o \
-        \( -name "*.a" -o -name "*.lib" \) ! -name "mujoco.lib" \
+        \( -name "*.a" -o -name "*.lib" \) ! -name "mujoco.lib" ! -name "mujoco_filament.lib" \
         -exec cp -p {} "${prefix}/lib/" \;
 
     # 4. Source-tree headers for studio / platform / filament-compat / render.
@@ -1084,10 +1088,10 @@ build_simulate_app() {
 }
 
 
-# The Python Studio viewer: platform libraries, SDK, then the Studio Python
-# modules (_studio bundling _render_filament/ux/sim/window/headless_ui/
-# state_payload, plus dear_imgui and implot) built into a wheel and installed.
-# The browser client and the C++ app are not built.
+# The Python Studio viewer: platform libraries, SDK, then the Filament and
+# Studio Python modules (_render_filament, _studio bundling ux/sim/window/
+# native_viewer_cc/headless_ui/state_payload, plus dear_imgui and implot) built
+# into a wheel and installed. The browser client and the C++ app are not built.
 build_studio_python() {
     echo "Building the Studio platform for Python..."
     build_studio_platform_libs

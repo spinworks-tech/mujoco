@@ -671,7 +671,7 @@ void GatherSpatialTendonPoints(const mjModel* model, const mjData* data,
   const bool is_catenary = mjv_isCatenary(model, data, tendon_id, &length);
   const int max_segments = mjMIN(model->vis.quality.numslices + 1, mjMAXCURVE);
   const float width = model->tendon_width[tendon_id];
-  mjtNum pts[3 * mjMAXCURVE];
+  mjtNum pts[3 * mjMAXSPOOL];
 
   if (is_catenary) {
     mjtNum x0[3];
@@ -695,12 +695,19 @@ void GatherSpatialTendonPoints(const mjModel* model, const mjData* data,
         continue;
       }
 
-      if (data->wrap_obj[j] >= 0 && data->wrap_obj[j + 1] >= 0) {
+      // same geom: arc, otherwise straight (e.g. between geoms in a chain)
+      if (data->wrap_obj[j] >= 0 &&
+          data->wrap_obj[j + 1] == data->wrap_obj[j]) {
         const int gid = data->wrap_obj[j];
-        const int npoints = mjv_geodesic(
-            pts, max_segments, data->geom_xpos + 3 * gid,
-            data->geom_xmat + 9 * gid, model->geom_size[3 * gid],
-            model->geom_type[gid], data->wrap_xpos + 3 * j - 3);
+
+        // spool: all turns, otherwise geodesic
+        int npoints = mjv_spool(model, data, tendon_id, j, pts, mjMAXSPOOL);
+        if (!npoints) {
+          npoints = mjv_geodesic(
+              pts, max_segments, data->geom_xpos + 3 * gid,
+              data->geom_xmat + 9 * gid, model->geom_size[3 * gid],
+              model->geom_type[gid], data->wrap_xpos + 3 * j - 3);
+        }
         for (int k = 0; k < npoints - 1; ++k) {
           points.emplace_back(ReadFloat3(pts, k), width);
           points.emplace_back(ReadFloat3(pts, k + 1), width);

@@ -33,6 +33,7 @@ from mujoco.mjx.third_party.mujoco_warp._src.ray import ray_mesh_with_bvh_anyhit
 from mujoco.mjx.third_party.mujoco_warp._src.ray import ray_plane
 from mujoco.mjx.third_party.mujoco_warp._src.render_optix import world_offset
 from mujoco.mjx.third_party.mujoco_warp._src.render_util import TILE_ROWS
+from mujoco.mjx.third_party.mujoco_warp._src.render_util import compute_fisheye_ray
 from mujoco.mjx.third_party.mujoco_warp._src.render_util import compute_ray
 from mujoco.mjx.third_party.mujoco_warp._src.render_util import pack_rgba_to_uint32
 from mujoco.mjx.third_party.mujoco_warp._src.render_util import tile_pixel
@@ -42,7 +43,9 @@ from mujoco.mjx.third_party.mujoco_warp._src.types import GeomType
 from mujoco.mjx.third_party.mujoco_warp._src.types import Model
 from mujoco.mjx.third_party.mujoco_warp._src.types import ObjType
 from mujoco.mjx.third_party.mujoco_warp._src.types import OptixScene
+from mujoco.mjx.third_party.mujoco_warp._src.types import ProjectionType
 from mujoco.mjx.third_party.mujoco_warp._src.types import RenderContext
+from mujoco.mjx.third_party.mujoco_warp._src.types import vec8
 from mujoco.mjx.third_party.mujoco_warp._src.warp_util import event_scope
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
@@ -581,7 +584,9 @@ def _make_cast_ray(
   """Build closest-hit or shadow-ray traversal specialized to the scene and backend."""
   ray_primitive = make_ray_primitive(geom_ray_types)
   # Extract scalar fields so cast_ray's closure does not retain OptixScene.
-  optix_extent, optix_grid, optix_planes = (optix.extent, optix.grid, optix.planes) if optix is not None else (0.0, 0, ())
+  optix_extent, optix_grid, optix_planes, has_optix_flexes = (
+    (optix.extent, optix.grid, optix.planes, len(optix.flexes) > 0) if optix is not None else (0.0, 0, (), False)
+  )
   wo = render_optix.get_wo() if optix is not None else None
 
   @wp.func
@@ -630,19 +635,7 @@ def _make_cast_ray(
 
     if wp.static(wo is not None):
       # Intersect the world's cell before traversing, including rays from cameras outside it.
-      tmin = float(0.0)
-      tmax = max_dist
-      intersects_cell = True
-      for axis in range(3):
-        if ray_dir_world[axis] != 0.0:
-          a = (-wp.static(optix_extent) - ray_origin_world[axis]) / ray_dir_world[axis]
-          b = (wp.static(optix_extent) - ray_origin_world[axis]) / ray_dir_world[axis]
-          tmin = wp.max(tmin, wp.min(a, b))
-          tmax = wp.min(tmax, wp.max(a, b))
-        elif wp.abs(ray_origin_world[axis]) > wp.static(optix_extent):
-          intersects_cell = False
-      intersects_cell = intersects_cell and tmax >= tmin
-      tmax = wp.max(0.0, tmax)
+      intersects_cell, tmin, tmax = render_optix.cell_range(ray_origin_world, ray_dir_world, max_dist, wp.static(optix_extent))
 
       origin = ray_origin_world + world_offset(worldid, wp.static(optix_grid), wp.static(3.0 * optix_extent))
 
@@ -662,26 +655,36 @@ def _make_cast_ray(
             dist = query.t
             # Custom normals use three attributes; the query holds the first two.
             is_triangle = False
-            if wp.static(any(t in geom_ray_types for t in (GeomType.MESH, GeomType.SDF, GeomType.HFIELD))):
-              gtype = geom_type[geom_id]
-              is_triangle = gtype == GeomType.MESH or gtype == GeomType.SDF or gtype == GeomType.HFIELD
-              if is_triangle:
+            if wp.static(has_optix_flexes):
+              # Flex instances follow every world's geoms; their faces are in world space.
+              flexid = int(query.instance_id) - geom_xpos_in.shape[0] * geom_type.shape[0]
+              if flexid >= 0:
+                is_triangle = True
+                geom_id = -2
+                geom_mesh_id = flexid
                 face_idx = int(query.primitive_index)
-                dataid = geom_dataid[worldid % geom_dataid.shape[0], geom_id]
-                mesh = wp.uint64(0)
-                mat = math.quat_to_mat(geom_xquat_in[worldid, geom_id])
-                if wp.static(int(GeomType.HFIELD) in geom_ray_types):
-                  if gtype == GeomType.HFIELD:
-                    mesh = hfield_bvh_id[dataid]
-                if wp.static(int(GeomType.MESH) in geom_ray_types or int(GeomType.SDF) in geom_ray_types):
-                  if gtype != GeomType.HFIELD:
-                    mesh = mesh_bvh_id[dataid]
-                    geom_mesh_id = dataid
-                    if wp.static(has_reframed_meshes):
-                      mat = mat @ mesh_bvh_rot[dataid]
-                normal = wp.normalize(mat @ wp.mesh_eval_face_normal(mesh, face_idx))
-                bary_u = 1.0 - query.u - query.v
-                bary_v = query.u
+                normal = wp.mesh_eval_face_normal(flex_bvh_id[flexid], face_idx)
+            if wp.static(any(t in geom_ray_types for t in (GeomType.MESH, GeomType.SDF, GeomType.HFIELD))):
+              if geom_id >= 0:
+                gtype = geom_type[geom_id]
+                is_triangle = gtype == GeomType.MESH or gtype == GeomType.SDF or gtype == GeomType.HFIELD
+                if is_triangle:
+                  face_idx = int(query.primitive_index)
+                  dataid = geom_dataid[worldid % geom_dataid.shape[0], geom_id]
+                  mesh = wp.uint64(0)
+                  mat = math.quat_to_mat(geom_xquat_in[worldid, geom_id])
+                  if wp.static(int(GeomType.HFIELD) in geom_ray_types):
+                    if gtype == GeomType.HFIELD:
+                      mesh = hfield_bvh_id[dataid]
+                  if wp.static(int(GeomType.MESH) in geom_ray_types or int(GeomType.SDF) in geom_ray_types):
+                    if gtype != GeomType.HFIELD:
+                      mesh = mesh_bvh_id[dataid]
+                      geom_mesh_id = dataid
+                      if wp.static(has_reframed_meshes):
+                        mat = mat @ mesh_bvh_rot[dataid]
+                  normal = wp.normalize(mat @ wp.mesh_eval_face_normal(mesh, face_idx))
+                  bary_u = 1.0 - query.u - query.v
+                  bary_v = query.u
             if not is_triangle:
               normal = wp.vec3(query.u, query.v, wp.optix_uint32_as_float(wp.optix_hit_object_get_attribute(2)))
 
@@ -1046,6 +1049,7 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
     cam_fovy: wp.array2d[float],
     cam_sensorsize: wp.array[wp.vec2],
     cam_intrinsic: wp.array2d[wp.vec4],
+    cam_distortion: wp.array2d[vec8],
     light_type: wp.array2d[int],
     light_castshadow: wp.array2d[bool],
     light_active: wp.array2d[bool],
@@ -1166,11 +1170,21 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
     world_bvh_root = group_root[worldid]
     color_accum = wp.vec3(0.0)
 
-    if wp.static(not rc_static["use_precomputed_rays"]):
+    if wp.static(not rc_static["use_precomputed_rays"] or rc_static["has_lens_distortion"]):
       cam_proj = cam_projection[mujoco_cam_id]
+
+    if wp.static(rc_static["has_lens_distortion"]):
+      is_fisheye = cam_proj == ProjectionType.FISHEYE
+      znear_cam = 0.0 if is_fisheye else wp.static(rc_static["znear"])
+    else:
+      znear_cam = wp.static(rc_static["znear"])
+
+    if wp.static(not rc_static["use_precomputed_rays"]):
       cam_fovy_val = cam_fovy[worldid % cam_fovy.shape[0], mujoco_cam_id]
       cam_sensor_val = cam_sensorsize[mujoco_cam_id]
       cam_intr_val = cam_intrinsic[worldid % cam_intrinsic.shape[0], mujoco_cam_id]
+      if wp.static(rc_static["has_lens_distortion"]):
+        cam_dist_val = cam_distortion[worldid % cam_distortion.shape[0], mujoco_cam_id]
       sample_w = img_w * wp.static(n_aa) if wp.static(nsamples > 1) else img_w
       sample_h = img_h * wp.static(n_aa) if wp.static(nsamples > 1) else img_h
 
@@ -1189,31 +1203,92 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
         else:
           sample_px = px
           sample_py = py
-        ray_dir_local_cam, ray_offset_local_cam = compute_ray(
-          cam_proj,
-          cam_fovy_val,
-          cam_sensor_val,
-          cam_intr_val,
-          sample_w,
-          sample_h,
-          sample_px,
-          sample_py,
-          wp.static(rc_static["znear"]),
-        )
+        if wp.static(rc_static["has_lens_distortion"]):
+          if is_fisheye:
+            ray_dir_local_cam = compute_fisheye_ray(
+              cam_fovy_val,
+              cam_sensor_val,
+              cam_intr_val,
+              cam_dist_val,
+              sample_w,
+              sample_h,
+              sample_px,
+              sample_py,
+            )
+            ray_offset_local_cam = wp.vec3(0.0, 0.0, 0.0)
+          else:
+            ray_dir_local_cam, ray_offset_local_cam = compute_ray(
+              cam_proj,
+              cam_fovy_val,
+              cam_sensor_val,
+              cam_intr_val,
+              sample_w,
+              sample_h,
+              sample_px,
+              sample_py,
+              wp.static(rc_static["znear"]),
+            )
+        else:
+          ray_dir_local_cam, ray_offset_local_cam = compute_ray(
+            cam_proj,
+            cam_fovy_val,
+            cam_sensor_val,
+            cam_intr_val,
+            sample_w,
+            sample_h,
+            sample_px,
+            sample_py,
+            wp.static(rc_static["znear"]),
+          )
+
+      if wp.static(rc_static["has_lens_distortion"]):
+        # A pixel of a camera with lens distortion that sees no ray is black.
+        if wp.length_sq(ray_dir_local_cam) == 0.0:
+          if sample == 0:
+            if do_seg:
+              seg_out[worldid, seg_out_idx] = wp.vec2i(-1, -1)
+            if do_depth:
+              depth_out[worldid, depth_out_idx] = 0.0
+          if wp.static(not rc_static["any_rgb"]):
+            return
+          if not do_rgb:
+            return
+          if wp.static(nsamples == 1):
+            rgb_out[worldid, rgb_out_idx] = wp.uint32(0xFF000000)
+          continue
 
       ray_origin_world = cam_pos_world
       if wp.static(rc_static["has_orthographic_camera"]):
         ray_origin_world = ray_origin_world + cam_mat_world @ ray_offset_local_cam
       ray_dir_world = cam_mat_world @ ray_dir_local_cam
 
-      # Start primary rays on the near plane.
-      inv_cos = 1.0 / wp.max(-ray_dir_local_cam[2], 1e-6)
-      ray_origin_world = ray_origin_world + wp.static(rc_static["znear"]) * inv_cos * ray_dir_world
-
-      if wp.static(rc_static["zfar"] > 0.0):
-        max_cam_dist = wp.static(rc_static["zfar"] - rc_static["znear"]) * inv_cos
+      if wp.static(rc_static["has_lens_distortion"]):
+        if is_fisheye:
+          # Fisheye rays can exceed 90° from the optical axis and do not intersect the planar near plane.
+          if wp.static(rc_static["zfar"] > 0.0):
+            if -ray_dir_local_cam[2] > 0.0:
+              max_cam_dist = wp.static(rc_static["zfar"]) / wp.max(-ray_dir_local_cam[2], 1e-6)
+            else:
+              max_cam_dist = float(MJ_MAXVAL)
+          else:
+            max_cam_dist = float(MJ_MAXVAL)
+        else:
+          # Start primary rays on the near plane.
+          inv_cos = 1.0 / wp.max(-ray_dir_local_cam[2], 1e-6)
+          ray_origin_world = ray_origin_world + wp.static(rc_static["znear"]) * inv_cos * ray_dir_world
+          if wp.static(rc_static["zfar"] > 0.0):
+            max_cam_dist = wp.static(rc_static["zfar"] - rc_static["znear"]) * inv_cos
+          else:
+            max_cam_dist = float(MJ_MAXVAL)
       else:
-        max_cam_dist = float(MJ_MAXVAL)
+        # Start primary rays on the near plane.
+        inv_cos = 1.0 / wp.max(-ray_dir_local_cam[2], 1e-6)
+        ray_origin_world = ray_origin_world + wp.static(rc_static["znear"]) * inv_cos * ray_dir_world
+
+        if wp.static(rc_static["zfar"] > 0.0):
+          max_cam_dist = wp.static(rc_static["zfar"] - rc_static["znear"]) * inv_cos
+        else:
+          max_cam_dist = float(MJ_MAXVAL)
 
       geom_id, dist, normal, u, v, f, mesh_id = cast_ray(
         geom_type,
@@ -1248,7 +1323,7 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
         wp.static(rc_static["enable_backface_culling"]),
       )
       if wp.static(rc_static["zfar"] > 0.0):
-        if geom_id != -1 and (dist * -ray_dir_local_cam[2]) > wp.static(rc_static["zfar"] - rc_static["znear"]):
+        if geom_id != -1 and (dist * -ray_dir_local_cam[2]) > wp.static(rc_static["zfar"]) - znear_cam:
           geom_id = -1
 
       splat_color = wp.vec3(0.0)
@@ -1283,18 +1358,19 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
             depth = 0.0
             if wp.static(has_splats):
               if splat_depth > 0.0:
-                depth = splat_depth * -ray_dir_local_cam[2] + wp.static(rc_static["znear"])
+                depth = splat_depth * -ray_dir_local_cam[2] + znear_cam
             depth_out[worldid, depth_out_idx] = depth
           else:
-            # Planar depth: project distance from the near plane onto the optical axis.
+            # Planar depth: project distance onto the optical axis.
             # In camera-local coordinates, the optical axis is -Z. The Z-component of the
             # normalized ray direction is negative, so -ray_dir_local_cam[2] gives cos(θ)
-            # between the ray and the optical axis.
+            # between the ray and the optical axis. A fisheye camera can see rays at 90°
+            # or more from the optical axis, whose planar depth is not positive.
             depth = dist
             if wp.static(has_splats):
               if splat_depth > 0.0:
                 depth = splat_depth
-            depth_out[worldid, depth_out_idx] = depth * -ray_dir_local_cam[2] + wp.static(rc_static["znear"])
+            depth_out[worldid, depth_out_idx] = depth * -ray_dir_local_cam[2] + znear_cam
 
       if wp.static(not rc_static["any_rgb"]):
         return
@@ -1583,6 +1659,7 @@ def render(m: Model, d: Data, rc: RenderContext):
     m.cam_fovy,
     m.cam_sensorsize,
     m.cam_intrinsic,
+    m.cam_distortion,
     m.light_type,
     m.light_castshadow,
     m.light_active,

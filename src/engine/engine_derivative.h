@@ -108,16 +108,43 @@ MJAPI mjtNum mjd_flexContactResidual(mjtNum k, mjtNum gap, mjtNum s, mjtNum lam)
 // natural frequency of the law: pair stiffness = mjFLEXCONTACT_OMEGA2 * min nonzero vertex mass
 #define mjFLEXCONTACT_OMEGA2 5e7
 
+// Lagged Coulomb friction of the flex-contact law, shared by the passive penalty and the IPC
+// contact mode. A pair with friction coefficient `mu` that carries the normal force `fn` and
+// slides at the tangential speed `vt` as the step starts resists tangential motion over the step
+// with the viscous coefficient
+//
+//   c = mu*fn / max(vt, mjFLEXCONTACT_VSLIP)
+//
+// so its force -c*v is linear in the end-of-step tangential velocity v: a damping c along the
+// pair's two tangent rows, which the metric carries as h*c*row'row. A sliding pair is opposed by
+// mu*fn; a sticking one creeps at mjFLEXCONTACT_VSLIP times the fraction of mu*fn in use.
+// Both the normal force and the slip speed are lagged: a pair that starts to slide is held above
+// mu*fn for the step in which it does, and `fn` must be a force the pair has delivered, not one
+// it is about to (the penalty's force on first penetration is not: see effContactBuild).
+// c is capped at `cmax`, for which the producers pass h*k with k the pair's normal stiffness: a
+// tangent row is then never stiffer in the metric than the pair's normal row (h*c <= h^2*k), so
+// friction cannot worsen the metric's conditioning beyond what the normal law already costs. The
+// cap binds where the lagged normal force is far above the load, as the penalty's is on impact.
+MJAPI mjtNum mjd_flexContactFriction(mjtNum mu, mjtNum fn, mjtNum vt, mjtNum cmax);
+
+// slip speed below which the friction law is viscous (m/s)
+#define mjFLEXCONTACT_VSLIP 1e-3
+
 // point mass of global flex vertex gv, 0 when it has no 3-dof body of its own (pinned)
 MJAPI mjtNum mjd_flexVertMass(const mjModel* m, const mjData* d, int gv);
 
-// count dynamic (3-dof) cage nodes of interpolated flex f
-int mjd_flexInterpDynNodes(const mjModel* m, int f);
+// per-flex contact stiffness scale:
+//   interpolated flex: count of dynamic (3-dof) nodes
+//   standard flex: total dynamic (3-dof) vertex mass M_dyn
+mjtNum mjd_flexContactScale(const mjModel* m, const mjData* d, int f);
 
 // passive contact stiffness of a pair; force and Hessian must use the same value
-//   flex_ndyn (optional, size nflex) provides precomputed mjd_flexInterpDynNodes(m, f)
+//   flex_scale (optional, size nflex) provides precomputed mjd_flexContactScale(m, d, f)
+//   side_nb, side_bid, side_bw (optional) reuse precomputed bodies/weights when side_nb[side] >= 0
 MJAPI mjtNum mjd_flexContactStiffness(const mjModel* m, const mjData* d, const mjContact* con,
-                                      const int* flex_ndyn);
+                                      const mjtNum* flex_scale, const int side_nb[2],
+                                      const int* const side_bid[2],
+                                      const mjtNum* const side_bw[2]);
 
 MJAPI int mjd_flexStiff_assemble(const mjModel* m, mjData* d, int* rownnz, int* rowadr,
                                  int* colind, mjtNum* val, mjtNum s1, mjtNum s2,
@@ -161,11 +188,12 @@ mjtBool mjd_flexStiff_active(const mjModel* m, int f, int flg_bend, int flg_stre
 mjtBool mjd_flexStiff_activeGen(const mjModel* m, int f, int flg_bend, int flg_stretch,
                                 int flg_general);
 
-// mjd_flexStiff_assembleGen with flg_general == 1 in one pass: fills rownnz and rowadr (nv),
-// allocates colind and val (nnz) from the arena and fills them; returns nnz
+// single-pass mjd_flexStiff_assembleGen: fills rownnz and rowadr (nv), allocates colind and val
+// (nnz) from the arena once the pattern is known, and fills them; returns nnz
 int mjd_flexStiff_assembleGenArena(const mjModel* m, mjData* d, int* rownnz, int* rowadr,
                                    int** colind, mjtNum** val, mjtNum s1, mjtNum s2,
-                                   int flg_bend, int flg_stretch, const mjtNum* Krot);
+                                   int flg_bend, int flg_stretch, const mjtNum* Krot,
+                                   int flg_general);
 
 // upper bound on the stack bytes of the pattern passes of the general assembly (no values)
 size_t mjd_flexStiff_assembleGenStack(const mjModel* m, int flg_bend, int flg_stretch,

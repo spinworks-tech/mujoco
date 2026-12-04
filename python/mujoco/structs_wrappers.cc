@@ -121,82 +121,6 @@ MjOptionWrapper::MjWrapper(const MjOptionWrapper& other) : MjOptionWrapper() {
 }
 
 // ==================== MJVISUAL ===============================================
-#define X(var) var(InitPyArray(ptr_->var, owner_))
-MjVisualHeadlightWrapper::MjWrapper()
-    : WrapperBase(new raw::MjVisualHeadlight{}),
-      X(ambient),
-      X(diffuse),
-      X(specular) {}
-
-MjVisualHeadlightWrapper::MjWrapper(raw::MjVisualHeadlight* ptr,
-                                    py::handle owner)
-    : WrapperBase(ptr, owner), X(ambient), X(diffuse), X(specular) {}
-#undef X
-
-MjVisualHeadlightWrapper::MjWrapper(const MjVisualHeadlightWrapper& other)
-    : MjVisualHeadlightWrapper() {
-  *this->ptr_ = *other.ptr_;
-}
-
-#define X(var) var(InitPyArray(ptr_->var, owner_))
-MjVisualRgbaWrapper::MjWrapper()
-    : WrapperBase(new raw::MjVisualRgba{}),
-      X(fog),
-      X(haze),
-      X(force),
-      X(inertia),
-      X(joint),
-      X(actuator),
-      X(actuatornegative),
-      X(actuatorpositive),
-      X(com),
-      X(camera),
-      X(light),
-      X(selectpoint),
-      X(connect),
-      X(contactpoint),
-      X(contactforce),
-      X(contactfriction),
-      X(contacttorque),
-      X(contactgap),
-      X(rangefinder),
-      X(constraint),
-      X(slidercrank),
-      X(crankbroken),
-      X(frustum) {}
-
-MjVisualRgbaWrapper::MjWrapper(raw::MjVisualRgba* ptr, py::handle owner)
-    : WrapperBase(ptr, owner),
-      X(fog),
-      X(haze),
-      X(force),
-      X(inertia),
-      X(joint),
-      X(actuator),
-      X(actuatornegative),
-      X(actuatorpositive),
-      X(com),
-      X(camera),
-      X(light),
-      X(selectpoint),
-      X(connect),
-      X(contactpoint),
-      X(contactforce),
-      X(contactfriction),
-      X(contacttorque),
-      X(contactgap),
-      X(rangefinder),
-      X(constraint),
-      X(slidercrank),
-      X(crankbroken),
-      X(frustum) {}
-#undef X
-
-MjVisualRgbaWrapper::MjWrapper(const MjVisualRgbaWrapper& other)
-    : MjVisualRgbaWrapper() {
-  *this->ptr_ = *other.ptr_;
-}
-
 MjVisualWrapper::MjWrapper()
     : WrapperBase(new raw::MjVisual{}),
       headlight(&ptr_->headlight, owner_),
@@ -1140,10 +1064,18 @@ MjvCameraWrapper::MjWrapper(const MjvCameraWrapper& other)
 // ==================== MJVGLCAMERA ============================================
 #define X(var) var(InitPyArray(ptr_->var, owner_))
 MjvGLCameraWrapper::MjWrapper()
-    : WrapperBase(new raw::MjvGLCamera{}), X(pos), X(forward), X(up) {}
+    : WrapperBase(new raw::MjvGLCamera{}),
+      X(pos),
+      X(forward),
+      X(up),
+      X(distortion) {}
 
 MjvGLCameraWrapper::MjWrapper(raw::MjvGLCamera* ptr, py::handle owner)
-    : WrapperBase(ptr, owner), X(pos), X(forward), X(up) {}
+    : WrapperBase(ptr, owner),
+      X(pos),
+      X(forward),
+      X(up),
+      X(distortion) {}
 #undef X
 
 MjvGLCameraWrapper::MjWrapper(raw::MjvGLCamera&& other) : MjvGLCameraWrapper() {

@@ -34,6 +34,7 @@ from mujoco.mjx.third_party.mujoco_warp._src import util_misc
 from mujoco.mjx.third_party.mujoco_warp._src.support import mat33_to_quat_polar
 from mujoco.mjx.third_party.mujoco_warp._src.support import next_act
 from mujoco.mjx.third_party.mujoco_warp._src.support import xfrc_accumulate
+from mujoco.mjx.third_party.mujoco_warp._src.types import MJ_MAXVAL
 from mujoco.mjx.third_party.mujoco_warp._src.types import MJ_MINVAL
 from mujoco.mjx.third_party.mujoco_warp._src.types import BiasType
 from mujoco.mjx.third_party.mujoco_warp._src.types import BroadphaseType
@@ -176,7 +177,7 @@ def _next_position(enable_sleep: bool = False):
 
 
 @cache_kernel
-def _next_velocity(enable_sleep: bool = False):
+def _next_velocity(enable_sleep: bool = False, check_badqacc: bool = False, warn_badqacc: bool = False):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
@@ -190,6 +191,7 @@ def _next_velocity(enable_sleep: bool = False):
     qacc_scale_in: float,
     # Data out:
     qvel_out: wp.array2d[float],
+    overflow_out: wp.array[int],
   ):
     worldid, dofid = wp.tid()
     if wp.static(enable_sleep):
@@ -198,7 +200,19 @@ def _next_velocity(enable_sleep: bool = False):
         return
 
     timestep = opt_timestep[worldid % opt_timestep.shape[0]]
-    qvel_out[worldid, dofid] = qvel_in[worldid, dofid] + qacc_scale_in * qacc_in[worldid, dofid] * timestep
+    qacc = qacc_in[worldid, dofid]
+    if wp.static(check_badqacc):
+      # check for bad acceleration values (NaN, Inf, or > MJ_MAXVAL)
+      if not wp.isfinite(qacc) or wp.abs(qacc) > MJ_MAXVAL:
+        prev = wp.atomic_or(overflow_out, worldid, OverflowType.BADQACC)  # kernel_analyzer: ignore[atomic]
+        if wp.static(warn_badqacc) and not (prev & OverflowType.BADQACC):
+          wp.printf(
+            "Nan, Inf or huge value in QACC at world %u DOF %u. The simulation is unstable.\n"
+            "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.BADQACC (or = 0 for all)\n",
+            worldid,
+            dofid,
+          )
+    qvel_out[worldid, dofid] = qvel_in[worldid, dofid] + qacc_scale_in * qacc * timestep
 
   return kernel
 
@@ -385,26 +399,34 @@ def _next_activation(
       act_out[worldid, j] = act
 
 
+@wp.kernel
+def _next_time(
+  # Model:
+  opt_timestep: wp.array[float],
+  # Data in:
+  time_in: wp.array[float],
+  # Data out:
+  time_out: wp.array[float],
+):
+  worldid = wp.tid()
+  time_out[worldid] = time_in[worldid] + opt_timestep[worldid % opt_timestep.shape[0]]
+
+
 @cache_kernel
-def _next_time_builder(warn_overflow: int):
+def _check_overflow_builder(warn_overflow: int):
   @wp.kernel(module="unique", enable_backward=False)
-  def _next_time(
-    # Model:
-    opt_timestep: wp.array[float],
+  def _check_overflow(
     # Data in:
     nefc_in: wp.array[int],
-    time_in: wp.array[float],
     nworld_in: int,
     naconmax_in: int,
     njmax_in: int,
     nacon_in: wp.array[int],
     ncollision_in: wp.array[int],
     # Data out:
-    time_out: wp.array[float],
     overflow_out: wp.array[int],
   ):
     worldid = wp.tid()
-    time_out[worldid] = time_in[worldid] + opt_timestep[worldid % opt_timestep.shape[0]]
     nefc = nefc_in[worldid]
 
     if nefc > njmax_in:
@@ -438,7 +460,7 @@ def _next_time_builder(warn_overflow: int):
         )
       overflow_out[worldid] = overflow_out[worldid] | OverflowType.NARROWPHASE
 
-  return _next_time
+  return _check_overflow
 
 
 @wp.kernel
@@ -671,7 +693,7 @@ def _next_plastic_tendon(
   tendon_springyield: wp.array2d[float],
   wrap_type: wp.array[int],
   wrap_objid: wp.array[int],
-  wrap_prm: wp.array[float],
+  wrap_prm: wp.array2d[float],
   # Data in:
   qpos_in: wp.array2d[float],
   qvel_in: wp.array2d[float],
@@ -701,7 +723,7 @@ def _next_plastic_tendon(
       if not awake:
         return
     for j in range(num):
-      L_next += wrap_prm[adr + j] * qpos_in[worldid, jnt_qposadr[wrap_objid[adr + j]]]
+      L_next += wrap_prm[worldid % wrap_prm.shape[0], adr + j] * qpos_in[worldid, jnt_qposadr[wrap_objid[adr + j]]]
   else:
     rownnz = ten_J_rownnz[tenid]
     rowadr = ten_J_rowadr[tenid]
@@ -1346,10 +1368,10 @@ def _advance(m: Model, d: Data, qacc: wp.array, qvel: Optional[wp.array] = None,
   sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP)
 
   wp.launch(
-    _next_velocity(sleep_enabled),
+    _next_velocity(sleep_enabled, True, bool(int(m.opt.warn_overflow) & OverflowType.BADQACC)),
     dim=(d.nworld, m.nv),
     inputs=[m.opt.timestep, m.dof_treeid, d.qvel, qacc, d.tree_awake, 1.0],
-    outputs=[d.qvel],
+    outputs=[d.qvel, d.overflow],
   )
 
   # advance positions with qvel if given, d.qvel otherwise (semi-implicit)
@@ -1564,21 +1586,7 @@ def _advance(m: Model, d: Data, qacc: wp.array, qvel: Optional[wp.array] = None,
   # advance history buffers before time advance
   history.insert_ctrl_history(m, d)
 
-  wp.launch(
-    _next_time_builder(int(m.opt.warn_overflow)),
-    dim=d.nworld,
-    inputs=[
-      m.opt.timestep,
-      d.nefc,
-      d.time,
-      d.nworld,
-      d.naconmax,
-      d.njmax,
-      d.nacon,
-      d.ncollision,
-    ],
-    outputs=[d.time, d.overflow],
-  )
+  wp.launch(_next_time, dim=d.nworld, inputs=[m.opt.timestep, d.time], outputs=[d.time])
 
   if sleep_enabled:
     nslept = sleep.sleep(m, d)
@@ -1775,7 +1783,7 @@ def _rk_perturb_state(
     _next_velocity(enable_sleep),
     dim=(d.nworld, m.nv),
     inputs=[m.opt.timestep, m.dof_treeid, qvel_t0, d.qacc, d.tree_awake, scale],
-    outputs=[d.qvel],
+    outputs=[d.qvel, d.overflow],
   )
 
   # activation
@@ -2538,6 +2546,7 @@ def _discrete_free_gyro_kernel(
     efm_K_rownnz: wp.array[int],
     body_freeadr: wp.array[int],
     flex_stiff_possible: wp.array[bool],
+    efm_con_stride: int,
     # Data in:
     nefc_in: wp.array[int],
     qvel_in: wp.array2d[float],
@@ -2582,7 +2591,8 @@ def _discrete_free_gyro_kernel(
     if (opt_enableflags & EnableBit.SLEEP) and (tree_awake_in[worldid, treeid] == 0):
       return
 
-    # Decoupling guards (mjd_freeGyroJoints): skip if K, flex, constraints, or rank-1 terms touch DOFs
+    # Decoupling guards (mjd_freeGyroJoints): skip if K, flex, constraints, or
+    # rank-1 terms touch DOFs.
     for r in range(6):
       if efm_K_rownnz[dof_adr + r] != 0:
         return
@@ -2628,12 +2638,15 @@ def _discrete_free_gyro_kernel(
     if wp.static(has_flex_passive):
       nacon = wp.min(nacon_in[0], contact_worldid_in.shape[0])
       for cid in range(tid, nacon, nthread):
-        if contact_worldid_in[cid] == worldid and efm_con_scale_in[cid] != 0.0:
-          nnz = efm_con_nnz_in[cid]
-          for j in range(nnz):
-            c = efm_con_dof_in[cid, j]
-            if c >= dof_adr and c < dof_adr + 6:
-              coupled = 1
+        if contact_worldid_in[cid] == worldid:
+          for r in range(efm_con_stride):
+            rowid = efm_con_stride * cid + r
+            if efm_con_scale_in[rowid] != 0.0:
+              nnz = efm_con_nnz_in[rowid]
+              for j in range(nnz):
+                c = efm_con_dof_in[rowid, j]
+                if c >= dof_adr and c < dof_adr + 6:
+                  coupled = 1
     if wp.tile_max(wp.tile(coupled))[0] != 0 or tid != 0:
       return
 
@@ -2709,12 +2722,22 @@ def _discrete_free_gyro_kernel(
   return _discrete_free_gyro
 
 
-def _launch_discrete_free_gyro(m: Model, d: Data, out: wp.array2d[float], qacc: wp.array2d[float], is_inverse: bool):
+def _launch_discrete_free_gyro(
+  m: Model,
+  d: Data,
+  out: wp.array2d[float],
+  qacc: wp.array2d[float],
+  is_inverse: bool,
+  efm_con: Optional[tuple] = None,
+):
   if m.opt.integrator != IntegratorType.DISCRETE:
     return
   has_fluid = m.has_fluid and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER))
   if passive.flex_passive_contact(m) and m.body_freeadr.size > 0:
-    efm_con_dof, _, efm_con_scale, _, efm_con_nnz = passive.build_efm_contact(m, d)
+    if efm_con is not None:
+      efm_con_dof, _, efm_con_scale, _, efm_con_nnz = efm_con[:5]
+    else:
+      efm_con_dof, _, efm_con_scale, _, efm_con_nnz = passive.build_efm_contact(m, d)
   else:
     efm_con_dof = wp.empty((0, 0), dtype=int, device=d.qacc.device)
     efm_con_scale = wp.empty(0, dtype=float, device=d.qacc.device)
@@ -2748,6 +2771,7 @@ def _launch_discrete_free_gyro(m: Model, d: Data, out: wp.array2d[float], qacc: 
       m.efm_K_rownnz,
       m.body_freeadr,
       m.flex_stiff_possible,
+      m.efm_con_stride,
       d.nefc,
       d.qvel,
       qacc,
@@ -2934,6 +2958,14 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
     smooth.com_vel(m, d)
   constraint.make_constraint(m, d)
 
+  # flag contacts and rows dropped by this pass: forward and the RK4 stages never reach _advance
+  wp.launch(
+    _check_overflow_builder(int(m.opt.warn_overflow)),
+    dim=d.nworld,
+    inputs=[d.nefc, d.nworld, d.naconmax, d.njmax, d.nacon, d.ncollision],
+    outputs=[d.overflow],
+  )
+
   if sleep_enabled:
     if m.neq > 0:
       woke_eq = wp.zeros(1, dtype=int) if m.opt.graph_conditional else None
@@ -3009,7 +3041,13 @@ def _tendon_velocity(
 
 
 @event_scope
-def fwd_velocity(m: Model, d: Data, cfrc_int_in: Optional[wp.array] = None, skip_com_vel: bool = False):
+def fwd_velocity(
+  m: Model,
+  d: Data,
+  cfrc_int_in: Optional[wp.array] = None,
+  skip_com_vel: bool = False,
+  efm_con: Optional[tuple] = None,
+):
   """Velocity-dependent computations.
 
   ``skip_com_vel`` reuses velocity kinematics prepared for connect/weld targets by
@@ -3031,12 +3069,14 @@ def fwd_velocity(m: Model, d: Data, cfrc_int_in: Optional[wp.array] = None, skip
 
   if not skip_com_vel:
     smooth.com_vel(m, d)
-  passive.passive(m, d)
+  if efm_con is None and m.opt.integrator == IntegratorType.DISCRETE and passive.flex_passive_contact(m):
+    efm_con = passive.build_efm_contact(m, d)
+  passive.passive(m, d, efm_con=efm_con)
   smooth.rne(m, d, cfrc_int_in=cfrc_int_in)
   smooth.tendon_bias(m, d, d.qfrc_bias)
   smooth.fluid_bias(m, d, d.qfrc_bias)
   if m.opt.integrator == IntegratorType.DISCRETE:
-    derivative.eff_shift(m, d)
+    derivative.eff_shift(m, d, efm_con=efm_con)
 
 
 @wp.kernel
@@ -3759,13 +3799,14 @@ def _qfrc_smooth(enable_sleep: bool):
 
 
 @event_scope
-def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
+def fwd_acceleration(m: Model, d: Data, factorize: bool = False, efm_con: Optional[tuple] = None):
   """Add up all non-constraint forces, compute qacc_smooth.
 
   Args:
     m: The model containing kinematic and dynamic information.
     d: The data object containing the current state and output arrays.
     factorize: Flag to factorize inertia matrix.
+    efm_con: Optional prebuilt passive flex contact terms for the discrete integrator.
   """
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   wp.launch(
@@ -3787,7 +3828,10 @@ def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
   if smooth.skip_qacc_smooth(m, d):
     return
   if m.opt.integrator == IntegratorType.DISCRETE:
-    derivative.eff_solve(m, d, d.qacc_smooth)
+    if solver.use_eff_solve_newton(m, d):
+      solver.eff_solve_newton(m, d, d.qacc_smooth, efm_con=efm_con)
+    else:
+      derivative.eff_solve(m, d, d.qacc_smooth, efm_con=efm_con)
   elif factorize:
     # the CG solver (solve_m for Mgrad) and noslip (M^-1 J') read the factor
     store_factor = (m.opt.solver == SolverType.CG) or (m.opt.noslip_iterations > 0)
@@ -3819,7 +3863,17 @@ def _forward(m: Model, d: Data, skip_sensor: bool = False):
     sensor.sensor_pos(m, d)
   _energy_pos(m, d, skip_sensor)
 
-  fwd_velocity(m, d, skip_com_vel=needs_eq_com_vel(m) and not bool(m.opt.enableflags & EnableBit.SLEEP))
+  efm_con = (
+    passive.build_efm_con(m, d)
+    if m.opt.integrator == IntegratorType.DISCRETE and passive.flex_passive_contact(m)
+    else None
+  )
+  fwd_velocity(
+    m,
+    d,
+    skip_com_vel=needs_eq_com_vel(m) and not bool(m.opt.enableflags & EnableBit.SLEEP),
+    efm_con=efm_con,
+  )
   if not skip_sensor:
     sensor.sensor_vel(m, d)
   _energy_vel(m, d, skip_sensor)
@@ -3828,11 +3882,11 @@ def _forward(m: Model, d: Data, skip_sensor: bool = False):
     if m.callback.control:
       m.callback.control(m, d)
   fwd_actuation(m, d)
-  fwd_acceleration(m, d, factorize=True)
+  fwd_acceleration(m, d, factorize=True, efm_con=efm_con)
 
-  solver.solve(m, d)
+  solver.solve(m, d, efm_con=efm_con)
   if m.opt.integrator == IntegratorType.DISCRETE:
-    _launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
+    _launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False, efm_con=efm_con)
   if m.opt.run_rne_postconstraint or (
     not skip_sensor and not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_rne_postconstraint
   ):
@@ -3893,11 +3947,16 @@ def step1(m: Model, d: Data):
 @event_scope
 def step2(m: Model, d: Data):
   """Advance simulation in two phases: after input is set by user."""
+  efm_con = (
+    passive.build_efm_con(m, d)
+    if m.opt.integrator == IntegratorType.DISCRETE and passive.flex_passive_contact(m)
+    else None
+  )
   fwd_actuation(m, d)
-  fwd_acceleration(m, d)
-  solver.solve(m, d)
+  fwd_acceleration(m, d, efm_con=efm_con)
+  solver.solve(m, d, efm_con=efm_con)
   if m.opt.integrator == IntegratorType.DISCRETE:
-    _launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
+    _launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False, efm_con=efm_con)
   if m.opt.run_rne_postconstraint or (not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_rne_postconstraint):
     smooth.rne_postconstraint(m, d)
   sensor.sensor_acc(m, d, skip_rne_postconstraint=True)

@@ -32,6 +32,37 @@ def _fenced_blocks(lang: str) -> list[str]:
   return re.findall(pattern, text, flags=re.MULTILINE | re.DOTALL)
 
 
+def _sliver_sheet(angle_deg: float, shear: float = 0.0) -> mujoco.MjModel:
+  """Returns 300 separate triangles which all have the given smallest angle."""
+  rng = np.random.default_rng(0)
+  angle, points = np.radians(angle_deg), []
+  for _ in range(300):
+    base, side = 0.01 * (1 + rng.random()), 0.01 * (0.5 + rng.random())
+    tri = np.array(
+        [[0, 0], [base, 0], [side * np.cos(angle), side * np.sin(angle)]]
+    )
+    turn = rng.random() * 2 * np.pi
+    rot = np.array(
+        [[np.cos(turn), -np.sin(turn)], [np.sin(turn), np.cos(turn)]]
+    )
+    points.append(tri @ rot.T + rng.random(2))
+  points = np.concatenate(points)
+  point = ' '.join(f'{x:.17g} {y:.17g} 0' for x, y in points)
+  texcoord = ' '.join(f'{x:.9g} {y:.9g}' for x, y in points)
+  element = ' '.join(str(i) for i in range(len(points)))
+  return mujoco.MjModel.from_xml_string(f"""<mujoco>
+    <worldbody>
+      <flexcomp name="s" type="direct" dim="2" radius="1e-5" mass="1"
+                point="{point}" element="{element}" texcoord="{texcoord}">
+        <contact contype="0" conaffinity="0" selfcollide="none"/>
+        <elasticity young="1e5" poisson="0.3" thickness="0.001"
+                    elastic2d="stretch" shear="{shear}"/>
+        <edge equality="false"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>""")
+
+
 class SkillClaimsTest(absltest.TestCase):
 
   def test_all_xml_snippets_compile_and_step(self):
@@ -168,7 +199,7 @@ class SkillClaimsTest(absltest.TestCase):
       with self.assertRaisesRegex(ValueError, 'R0 is not orthonormal'):
         mujoco.MjModel.from_xml_string(flat_xml)
 
-  def test_effsolve_pcg_runs_for_all_solvers_and_exact_on_rods_and_2d(self):
+  def test_effsolve_follows_solver_and_exact_on_rods_and_2d(self):
     # 1D rod and non-interpolated 2D flex use exact sparse Cholesky (1 iter).
     rod_xml = """<mujoco>
       <option timestep="0.01" integrator="discrete" iterations="1"
@@ -213,8 +244,9 @@ class SkillClaimsTest(absltest.TestCase):
           d_cloth.warning[mujoco.mjtWarning.mjWARN_INERTIA].number, 0
       )
 
-    # Stiff 3D trilinear flex iterates in mj_effSolve for BOTH Newton and CG.
-    for solver in ('Newton', 'CG'):
+    # Stiff 3D trilinear flex: Newton solves directly by Cholesky (0 warnings
+    # at iterations=1), while CG iterates via SGS PCG and hits the cap.
+    for solver, expect_warn in (('Newton', False), ('CG', True)):
       solid_xml = f"""<mujoco>
         <option timestep="0.01" integrator="discrete" solver="{solver}"
                 iterations="1" tolerance="1e-8"/>
@@ -231,9 +263,14 @@ class SkillClaimsTest(absltest.TestCase):
       m_solid = mujoco.MjModel.from_xml_string(solid_xml)
       d_solid = mujoco.MjData(m_solid)
       mujoco.mj_step(m_solid, d_solid)
-      self.assertGreater(
-          d_solid.warning[mujoco.mjtWarning.mjWARN_INERTIA].number, 0
-      )
+      if expect_warn:
+        self.assertGreater(
+            d_solid.warning[mujoco.mjtWarning.mjWARN_INERTIA].number, 0
+        )
+      else:
+        self.assertEqual(
+            d_solid.warning[mujoco.mjtWarning.mjWARN_INERTIA].number, 0
+        )
 
   def test_refsafe_clamps_equalities_under_euler_and_implicitfast_only(self):
     def edge_aref(integrator: str, timeconst: float) -> float:
@@ -589,6 +626,104 @@ class SkillClaimsTest(absltest.TestCase):
 
     self.assertLess(abs(end_twist_err(True)), 1e-3)
     self.assertAlmostEqual(end_twist_err(False), -1.0 / (n - 1), delta=2e-3)
+
+  def test_shear_makes_2d_membrane_orthotropic_along_texcoord(self):
+    young, poisson, eps = 1e5, 0.3, 1e-5
+    g_iso = young / (2 * (1 + poisson))
+
+    def sheet(elasticity: str, texcoord: str = '') -> mujoco.MjModel:
+      return mujoco.MjModel.from_xml_string(f"""<mujoco>
+        <worldbody>
+          <flexcomp name="s" type="direct" dim="2" radius="0.001" mass="1"
+                    point="0 0 0 1 0 0 1 1 0 0 1 0" element="0 1 2 0 2 3"
+                    {texcoord}>
+            <contact contype="0" conaffinity="0" selfcollide="none"/>
+            <elasticity young="{young}" poisson="{poisson}" thickness="0.01"
+                        elastic2d="stretch" {elasticity}/>
+            <edge equality="false"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>""")
+
+    def energy(m: mujoco.MjModel, gradient) -> float:
+      d = mujoco.MjData(m)
+      mujoco.mj_forward(m, d)
+      u = eps * d.flexvert_xpos[:, :2] @ np.asarray(gradient, dtype=float).T
+      for v in range(m.nflexvert):
+        adr = m.jnt_qposadr[m.body_jntadr[m.flex_vertbodyid[v]]]
+        d.qpos[adr : adr + 2] = u[v]
+      mujoco.mj_forward(m, d)
+      return float(-0.5 * d.qfrc_spring @ d.qpos)
+
+    stretch_x, shear_xy = [[1, 0], [0, 0]], [[0, 1], [0, 0]]
+    along_xy = 'texcoord="0 0 1 0 1 1 0 1"'
+    along_bias = 'texcoord="0 0 1 -1 2 0 1 1"'  # u = x + y, v = y - x
+    iso = sheet('')
+    soft = sheet(f'shear="{0.1 * g_iso}"', along_xy)
+    bias = sheet(f'shear="{0.1 * g_iso}"', along_bias)
+
+    # Only the shear along the material axes softens, by G / G_iso.
+    self.assertAlmostEqual(
+        energy(soft, stretch_x) / energy(iso, stretch_x), 1.0, delta=1e-3
+    )
+    self.assertAlmostEqual(
+        energy(soft, shear_xy) / energy(iso, shear_xy), 0.1, delta=1e-3
+    )
+    # The axes follow texcoord: on the bias, stretching along x softens.
+    self.assertLess(energy(bias, stretch_x) / energy(iso, stretch_x), 0.9)
+    self.assertAlmostEqual(
+        energy(bias, shear_xy) / energy(iso, shear_xy), 1.0, delta=1e-3
+    )
+    with self.assertRaisesRegex(ValueError, 'requires texcoord'):
+      sheet(f'shear="{0.1 * g_iso}"')
+
+  def test_sliver_triangles_exceed_float32_conditioning(self):
+    if mujoco.MJTNUM_DTYPE == np.float32:
+      self.skipTest('The condition number of the metric requires float64.')
+
+    def unresolved(angle_deg: float, shear: float = 0.0) -> tuple[int, float]:
+      m = _sliver_sheet(angle_deg, shear)
+      k = m.flex_stiffness.reshape(-1, 21)[:, :6]
+      rows, cols = np.triu_indices(3)
+      metric = np.zeros((len(k), 3, 3))
+      metric[:, rows, cols] = metric[:, cols, rows] = k
+      eig = np.linalg.eigvalsh(metric)
+      self.assertGreater(eig.min(), 0)  # positive definite in float64
+      condition = eig[:, 2] / eig[:, 0]
+      # float32 does not resolve the smallest eigenvalue above 1 / epsilon.
+      count = int((condition > 1 / np.finfo(np.float32).eps).sum())
+      return count, float(np.median(condition))
+
+    count_05, cond_05 = unresolved(0.5)
+    count_2, cond_2 = unresolved(2.0)
+    # The condition number grows as 1 / angle^4: 4x the angle, 256x smaller.
+    self.assertAlmostEqual(cond_05 / cond_2 / 256, 1.0, delta=0.1)
+    # Every triangle below ~1 degree, elongated ones up to ~3 degrees.
+    self.assertEqual(count_05, 300)
+    self.assertEqual(unresolved(1.0)[0], 300)
+    self.assertBetween(count_2, 1, 299)
+    self.assertGreater(unresolved(3.0)[0], 0)
+    self.assertEqual(unresolved(4.0)[0], 0)
+    # A soft shear modulus needs better triangles.
+    g_iso = 1e5 / (2 * (1 + 0.3))
+    self.assertGreater(unresolved(7.0, 0.01 * g_iso)[0], 0)
+    self.assertEqual(unresolved(10.0, 0.01 * g_iso)[0], 0)
+
+  def test_compiler_warns_about_sliver_triangles(self):
+    def sliver_warnings(angle_deg: float) -> list[str]:
+      messages = []
+      callback = mujoco.get_mju_user_warning()
+      mujoco.set_mju_user_warning(messages.append)
+      try:
+        _sliver_sheet(angle_deg)
+      finally:
+        mujoco.set_mju_user_warning(callback)
+      return [message for message in messages if 'sliver' in message]
+
+    self.assertEmpty(sliver_warnings(4.0))
+    warned = sliver_warnings(0.5)
+    self.assertLen(warned, 1)
+    self.assertIn('sliver triangles (300 of 300)', warned[0])
 
 
 if __name__ == '__main__':

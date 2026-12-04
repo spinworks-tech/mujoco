@@ -189,6 +189,7 @@ class OverflowType(enum.IntFlag):
     ITERATIONS: solver iteration limit reached
     LS_ITERATIONS: linesearch iteration limit reached
     TACTILE: tactile sensor collision pair overflow
+    BADQACC: bad number in integrated acceleration (NaN, Inf, or |qacc| > MJ_MAXVAL)
     ALL: all overflows
   """
 
@@ -205,6 +206,7 @@ class OverflowType(enum.IntFlag):
   ITERATIONS = 1 << 9
   LS_ITERATIONS = 1 << 10
   TACTILE = 1 << 11
+  BADQACC = 1 << 12
   ALL = (
     NEFC
     | NJMAX_NNZ
@@ -218,6 +220,7 @@ class OverflowType(enum.IntFlag):
     | ITERATIONS
     | LS_ITERATIONS
     | TACTILE
+    | BADQACC
   )
 
 
@@ -245,10 +248,13 @@ class ProjectionType(enum.IntEnum):
   Attributes:
     PERSPECTIVE: perspective projection
     ORTHOGRAPHIC: orthographic projection
+    FISHEYE: fisheye (Kannala-Brandt) projection, coefficients: k1 k2 k3 k4
   """
 
   PERSPECTIVE = mujoco.mjtProjection.mjPROJ_PERSPECTIVE
   ORTHOGRAPHIC = mujoco.mjtProjection.mjPROJ_ORTHOGRAPHIC
+  # TODO(team): use mujoco.mjtProjection.mjPROJ_FISHEYE once mujoco >= 4.0.2 is required.
+  FISHEYE = 2
 
 
 class Stage(enum.IntEnum):
@@ -525,6 +531,34 @@ class ConeType(enum.IntEnum):
 
   PYRAMIDAL = mujoco.mjtCone.mjCONE_PYRAMIDAL
   ELLIPTIC = mujoco.mjtCone.mjCONE_ELLIPTIC
+
+
+class FricMix(enum.IntEnum):
+  """Friction mixing rule for equal-priority contacts.
+
+  Attributes:
+    MAX: element-wise maximum
+    GEOMETRIC: element-wise geometric mean
+    MIN: element-wise minimum
+  """
+
+  # TODO(team): use mujoco.mjtFricMix when mujoco>=4.0.2 is required
+  MAX = 0
+  GEOMETRIC = 1
+  MIN = 2
+
+
+class SolMix(enum.IntEnum):
+  """Solver parameter mixing rule for equal-priority contact pairs.
+
+  Attributes:
+    AVERAGE: legacy element-wise arithmetic average (min for direct solref)
+    SERIES: viscoelastic series compliance (soft dominates)
+  """
+
+  # TODO(team): use mujoco.mjtSolMix when mujoco>=4.0.2 is required.
+  AVERAGE = 0
+  SERIES = 1
 
 
 class IntegratorType(enum.IntEnum):
@@ -863,6 +897,7 @@ class WrapType(enum.IntEnum):
     SITE: pass through site
     SPHERE: wrap around sphere
     CYLINDER: wrap around (infinite) cylinder
+    SPOOL: wind around cylinder on a hinge, any number of turns
   """
 
   JOINT = mujoco.mjtWrap.mjWRAP_JOINT
@@ -870,6 +905,8 @@ class WrapType(enum.IntEnum):
   SITE = mujoco.mjtWrap.mjWRAP_SITE
   SPHERE = mujoco.mjtWrap.mjWRAP_SPHERE
   CYLINDER = mujoco.mjtWrap.mjWRAP_CYLINDER
+  # TODO(team): use mujoco.mjtWrap.mjWRAP_SPOOL when mujoco>=4.0.2 is required
+  SPOOL = 6
 
 
 class State(enum.IntEnum):
@@ -1075,6 +1112,8 @@ class Option:
     enableflags: bit flags for enabling optional features
     sdf_initpoints: number of starting points for gradient descent
     sdf_iterations: max number of iterations for gradient descent
+    fricmix: friction mixing rule for contact pairs (FricMix)
+    solmix: solver parameter mixing rule for contact pairs (SolMix)
 
   warp only fields:
     impratio_invsqrt: ratio of friction-to-normal contact impedance (stored as inverse square root)
@@ -1117,6 +1156,8 @@ class Option:
   enableflags: int
   sdf_initpoints: int
   sdf_iterations: int
+  fricmix: int
+  solmix: int
   # warp only fields:
   impratio_invsqrt: array("*", float)
   broadphase: BroadphaseType
@@ -1364,7 +1405,6 @@ class Model:
     geom_matid: material id for rendering                    (*, ngeom,)
     geom_group: geom group inclusion/exclusion mask          (ngeom,)
     geom_priority: geom contact priority                     (ngeom,)
-    geom_solmix: mixing coef for solref/imp in geom pair     (*, ngeom,)
     geom_solref: constraint solver reference: contact        (*, ngeom, mjNREF)
     geom_solimp: constraint solver impedance: contact        (*, ngeom, mjNIMP)
     geom_size: geom-specific size parameters                 (*, ngeom, 3)
@@ -1397,6 +1437,7 @@ class Model:
     cam_resolution: resolution: pixels [width, height]       (ncam, 2)
     cam_sensorsize: sensor size: length [width, height]      (ncam, 2)
     cam_intrinsic: [focal length; principal point]           (*, ncam, 4)
+    cam_distortion: lens distortion coefficients             (*, ncam, 8)
     light_mode: light tracking mode (CamLightType)           (nlight,)
     light_bodyid: id of light's body                         (nlight,)
     light_targetbodyid: id of targeted body; -1: none        (nlight,)
@@ -1418,7 +1459,6 @@ class Model:
     flex_conaffinity: flex contact affinity                  (nflex,)
     flex_condim: contact dimensionality (1, 3, 4, 6)         (nflex,)
     flex_priority: geom contact priority                     (nflex,)
-    flex_solmix: mixing coef for solref/imp in geom pair     (nflex,)
     flex_solref: constraint solver reference: contact        (nflex, mjNREF)
     flex_solimp: constraint solver impedance: contact        (nflex, mjNIMP)
     flex_friction: friction for (slide, spin, roll)          (nflex, 3)
@@ -1463,6 +1503,8 @@ class Model:
     flex_node0: reference node positions in qpos0            (nflexnode, 3)
     flexedge_length0: edge lengths in qpos0                  (nflexedge,)
     flexedge_invweight0: inv. inertia for the edge           (nflexedge,)
+    flexvert_weight0: vertex contact quadrature weights      (nflexvert,)
+    flexelem_weight0: element contact quadrature weights     (nflexelem,)
     flex_radius: radius around primitive element             (nflex,)
     flex_size: vertex bounding box half sizes in qpos0       (nflex, 3)
     flex_stiffness: finite element stiffness matrix          (nflexstiffness,)
@@ -1567,7 +1609,7 @@ class Model:
     tendon_invweight0: inv. weight in qpos0                  (*, ntendon)
     wrap_type: wrap object type (WrapType)                   (nwrap,)
     wrap_objid: object id: geom, site, joint                 (nwrap,)
-    wrap_prm: divisor, joint coef, or site id                (nwrap,)
+    wrap_prm: divisor, coef, site id, hinge winding in qpos0 (*, nwrap)
     actuator_trntype: transmission type (TrnType)            (nactuator,)
     actuator_dyntype: dynamics type (DynType)                (nactuator,)
     actuator_gaintype: gain type (GainType)                  (nactuator,)
@@ -1633,7 +1675,7 @@ class Model:
     mapM2D: index mapping from M to D                        (nD,)
     mapD2M: index mapping from D to M                        (nC,)
 
-  warp only fields:
+    # warp only fields:
     nefmK: number of non-zeros in effective flex stiffness matrix
     nefmdof: number of covered flex vertex triples
     nefmL: number of non-zeros in 1D rod effective Cholesky factor
@@ -1735,6 +1777,7 @@ class Model:
     tendon_geom_adr: geom tendon address
     tendon_limited_adr: addresses for limited tendons
     max_ten_J_rownnz: maximum number of non-zeros in a tendon row
+    max_efc_J_rownnz: upper bound on the number of non-zeros in a constraint Jacobian row
     tendon_geom_wrapadr: first geom wrap index per tendon (into wrap_geom_adr)
     wrap_jnt_adr: addresses for joint tendon wrap object
     wrap_site_adr: addresses for site tendon wrap object
@@ -1743,6 +1786,9 @@ class Model:
     wrap_geom_adr: addresses for geom tendon wrap object
     wrap_geom_lca: lowest common ancestor body of each geom wrap's
                    (site0, geom), (geom, site1), (site0, site1) pairs
+    wrap_chain_adr: first geom of each chain of consecutive geoms,
+                    index into wrap_geom_adr
+    max_wrap_chain: maximum number of geoms in a chain
     wrap_pulley_scale: pulley scaling                        (nwrap,)
     actuator_trntype_body_adr: addresses for actuators
                                with body transmission
@@ -1825,6 +1871,7 @@ class Model:
     flex_rodhinge_map: flex id and flex_bending address of each rod hinge   (nflexrodhinge, 2)
     nflexrodedge: number of 1D DER rod chain edges across all flexes
     efm_con_max_dof: maximum DOFs affected by a passive flex contact
+    efm_con_stride: rows per contact in passive flex metric buffers (1 or 3)
     flex_rod_is_chain: whether flex is an open 1D single-hinge DER chain    (nflex,)
     flex_rod_has_twist: whether flex is a 1D DER rod with twist or box      (nflex,)
     flex_rod_is_box: whether flex is a 1D DER rod with box cross-section    (nflex,)
@@ -1979,7 +2026,6 @@ class Model:
   geom_matid: array("*", "ngeom", int)
   geom_group: array("ngeom", int)
   geom_priority: array("ngeom", int)
-  geom_solmix: array("*", "ngeom", float)
   geom_solref: array("*", "ngeom", wp.vec2)
   geom_solimp: array("*", "ngeom", vec5)
   geom_size: array("*", "ngeom", wp.vec3)
@@ -2012,6 +2058,7 @@ class Model:
   cam_resolution: array("ncam", wp.vec2i)
   cam_sensorsize: array("ncam", wp.vec2)
   cam_intrinsic: array("*", "ncam", wp.vec4)
+  cam_distortion: array("*", "ncam", vec8)
   light_mode: array("nlight", int)
   light_bodyid: array("nlight", int)
   light_targetbodyid: array("nlight", int)
@@ -2033,7 +2080,6 @@ class Model:
   flex_conaffinity: array("nflex", int)
   flex_condim: array("nflex", int)
   flex_priority: array("nflex", int)
-  flex_solmix: array("nflex", float)
   flex_solref: array("nflex", wp.vec2)
   flex_solimp: array("nflex", vec5)
   flex_friction: array("nflex", wp.vec3)
@@ -2078,6 +2124,8 @@ class Model:
   flex_node0: array("nflexnode", wp.vec3)
   flexedge_length0: array("nflexedge", float)
   flexedge_invweight0: array("nflexedge", float)
+  flexvert_weight0: array("nflexvert", float)
+  flexelem_weight0: array("nflexelem", float)
   flex_radius: array("nflex", float)
   flex_size: array("nflex", wp.vec3)
   flex_stiffness: array("nflexstiffness", float)
@@ -2182,7 +2230,7 @@ class Model:
   tendon_invweight0: array("*", "ntendon", float)
   wrap_type: array("nwrap", int)
   wrap_objid: array("nwrap", int)
-  wrap_prm: array("nwrap", float)
+  wrap_prm: array("*", "nwrap", float)
   actuator_trntype: array("nactuator", int)
   actuator_dyntype: array("nactuator", int)
   actuator_gaintype: array("nactuator", int)
@@ -2343,6 +2391,7 @@ class Model:
   tendon_geom_adr: array("ntendon_geom", int)
   tendon_limited_adr: array("ntendon_limited", int)
   max_ten_J_rownnz: int
+  max_efc_J_rownnz: int
   tendon_geom_wrapadr: array("ntendon", int)
   wrap_jnt_adr: array("nwrap_jnt", int)
   wrap_site_adr: array("nwrap_site", int)
@@ -2350,6 +2399,8 @@ class Model:
   wrap_site_pair_lca: array("nwrap_site_pair", int)
   wrap_geom_adr: array("nwrap_geom", int)
   wrap_geom_lca: array("nwrap_geom", wp.vec3i)
+  wrap_chain_adr: array("nwrap_chain", int)
+  max_wrap_chain: int
   wrap_pulley_scale: array("nwrap", float)
   actuator_trntype_body_adr: array("nacttrnbody", int)
   sensor_pos_adr: array("nsensor_pos", int)
@@ -2425,6 +2476,7 @@ class Model:
   flex_rodhinge_map: array("nflexrodhinge", wp.vec2i)
   nflexrodedge: int
   efm_con_max_dof: int
+  efm_con_stride: int
   flex_rod_is_chain: array("nflex", bool)
   flex_rod_has_twist: array("nflex", bool)
   flex_rod_is_box: array("nflex", bool)
@@ -2997,7 +3049,11 @@ class OptixScene:
     planes: enabled plane geom ids, which cast_ray intersects without the IAS
     grid: worlds per axis of the cubic world grid
     write_instances: kernel writing `instances` from the current geom poses
+    flexes: (flex id, surface points, vertex and side of each point) of each 2D and 3D flex
+    flex_accels: acceleration structure over each flex's surface points in all worlds
+    flexvert_norm: vertex normals the 2D flex surfaces are offset along (nworld, nflexvert)
     pipeline: render pipeline (warp_optix.Pipeline), compiled with the render context
+    ray_pipeline: ray pipeline (warp_optix.Pipeline) for rays(), compiled on first use
   """
 
   mesh_traversable: wp.array
@@ -3009,7 +3065,11 @@ class OptixScene:
   planes: tuple
   grid: int
   write_instances: wp.Kernel
+  flexes: tuple = ()
+  flex_accels: tuple = ()
+  flexvert_norm: Optional[wp.array2d] = None
   pipeline: object = None
+  ray_pipeline: object = None
 
 
 @dataclasses.dataclass
@@ -3100,6 +3160,9 @@ class RenderContext:
     has_orthographic_camera: True iff any actively rendering camera uses
       orthographic projection. When False, the kernel skips the ray origin
       offset since it is always zero for perspective-only scenes.
+    has_lens_distortion: True iff any actively rendering camera has a lens
+      distortion model. When False, the kernel skips the check for pixels
+      that see no ray.
     enable_vertex_normals: when True, shade meshes from their authored vertex
       normals, matching mjr_uploadMesh; when False, use the face normal.
     enable_specular: when True, evaluate the Phong specular highlight per
@@ -3203,6 +3266,7 @@ class RenderContext:
   light_attenuation_is_default: bool
   has_spot_lights: bool
   has_orthographic_camera: bool
+  has_lens_distortion: bool
   splat_position: array("*", wp.vec3)
   splat_rotation: array("*", wp.quat)
   splat_scale: array("*", wp.vec3)

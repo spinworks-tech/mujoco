@@ -146,6 +146,7 @@ void mjccd_center(const void *obj, ccd_vec3_t *center) {
 // center function for convex collision algorithms
 void mjc_center(mjtNum res[3], const mjCCDObj *obj) {
   int g = obj->geom;
+  int s = obj->site;
   int f = obj->flex;
   int e = obj->elem;
   int v = obj->vert;
@@ -153,7 +154,7 @@ void mjc_center(mjtNum res[3], const mjCCDObj *obj) {
   if (obj->geom_type == mjGEOM_HFIELD) {
     mjtNum lcen[3] = {0, 0, 0};
     for (int i=0; i < 6; i++) {
-      mji_addTo3(lcen, obj->data.hfield.prism[i]);
+      mji_addTo3(lcen, obj->data.hfield.prism + 3*i);
     }
     mju_scl3(lcen, lcen, 1.0/6.0);
     mji_mulMatVec3(res, obj->mat, lcen);
@@ -161,8 +162,8 @@ void mjc_center(mjtNum res[3], const mjCCDObj *obj) {
     return;
   }
 
-  // return geom position
-  if (g >= 0) {
+  // return geom or site position
+  if (g >= 0 || s >= 0) {
     mji_copy3(res, obj->pos);
     return;
   }
@@ -415,7 +416,6 @@ static void mjc_hillclimbSupport(mjtNum res[3], mjCCDObj* obj, const mjtNum dir[
   mulMatTVec3(local_dir, mat, dir);
 
   int prev = -1;
-  int imax;
 
   // map continuous direction to discrete 3x3x3 grid (-1, 0, 1) indices
   int cx = (local_dir[0] > 0.4) - (local_dir[0] < -0.4) + 1;
@@ -423,17 +423,16 @@ static void mjc_hillclimbSupport(mjtNum res[3], mjCCDObj* obj, const mjtNum dir[
   int cz = (local_dir[2] > 0.4) - (local_dir[2] < -0.4) + 1;
   int grid_idx = obj->data.mesh.extrema[cx*9 + cy*3 + cz];
 
-  if (obj->meshindex >= 0) {
-    // warm start: pick the better of cached vertex vs grid seed
-    mjtNum cached_dot = dot3f(local_dir, verts + 3*vert_globalid[obj->meshindex]);
-    mjtNum seed_dot = dot3f(local_dir, verts + 3*vert_globalid[grid_idx]);
-    imax = (seed_dot > cached_dot) ? grid_idx : obj->meshindex;
-  } else {
-    // cold start: use grid seed
-    imax = grid_idx;
-  }
-
+  // warm start: pick the better of cached vertex vs grid seed; cold start: grid seed
+  int imax = obj->meshindex >= 0 ? obj->meshindex : grid_idx;
   mjtNum max = dot3f(local_dir, verts + 3*vert_globalid[imax]);
+  if (grid_idx != imax) {
+    mjtNum seed_dot = dot3f(local_dir, verts + 3*vert_globalid[grid_idx]);
+    if (seed_dot > max) {
+      max = seed_dot;
+      imax = grid_idx;
+    }
+  }
 
   // hillclimb until no change
   while (imax != prev) {
@@ -469,21 +468,21 @@ static void mjc_prism_support(mjtNum res[3], mjCCDObj* obj, const mjtNum dir[3])
 
   int istart, ibest;
   mjtNum best, tmp;
-  mjtNum (*prism)[3] = obj->data.hfield.prism;
+  const mjtNum* prism = obj->data.hfield.prism;
 
   // find best vertex in halfspace determined by local_dir.z
   istart = local_dir[2] < 0 ? 0 : 3;
   ibest = istart;
-  best = mju_dot3(prism[istart], local_dir);
+  best = mju_dot3(prism + 3*istart, local_dir);
   for (int i=1; i < 3; i++) {
-    if ((tmp = mju_dot3(prism[istart + i], local_dir)) > best) {
+    if ((tmp = mju_dot3(prism + 3*(istart + i), local_dir)) > best) {
       ibest = istart + i;
       best = tmp;
     }
   }
 
   obj->vertindex = ibest;
-  localToGlobal(res, obj->mat, prism[ibest], obj->pos);
+  localToGlobal(res, obj->mat, prism + 3*ibest, obj->pos);
 }
 
 
@@ -501,15 +500,15 @@ static void mjc_initHFieldPrism(mjCCDObj* obj, int prism_id) {
   int gc[3] = {c, c + tri, c + 1};
   int gr[3] = {r + 1 - tri, r, r + 1};
 
-  mjtNum (*prism)[3] = obj->data.hfield.prism;
+  mjtNum* prism = obj->data.hfield.prism;
   for (int k = 0; k < 3; k++) {
     mjtNum x = dx * gc[k] - obj->size[0];
     mjtNum y = dy * gr[k] - obj->size[1];
     mjtNum z = hdata[gr[k] * (nc + 1) + gc[k]] * obj->size[2];
-    prism[k][0] = prism[3 + k][0] = x;
-    prism[k][1] = prism[3 + k][1] = y;
-    prism[k][2] = -obj->size[3];
-    prism[3 + k][2] = z;
+    prism[3*k + 0] = prism[3*(3 + k) + 0] = x;
+    prism[3*k + 1] = prism[3*(3 + k) + 1] = y;
+    prism[3*k + 2] = -obj->size[3];
+    prism[3*(3 + k) + 2] = z;
   }
   obj->data.hfield.prism_id = prism_id;
 }
@@ -557,10 +556,9 @@ void mjccd_support(const void *_obj, const ccd_vec3_t *_dir, ccd_vec3_t *vec) {
   mjCCDObj *obj = (mjCCDObj *)_obj;
   mjtNum *res = vec->v;
   const mjtNum *dir = _dir->v;
-  int g = obj->geom;
 
-  if (g < 0) {
-    int f = obj->flex;
+  int f = obj->flex;
+  if (f >= 0) {
     int dim = obj->data.flex.dim[f];
 
     // flex element
@@ -828,6 +826,7 @@ static void mjc_initCCDObjSupport(mjCCDObj* obj, const mjModel* m, int dataid) {
 // initialize a CCD object
 void mjc_initCCDObj(mjCCDObj* obj, const mjModel* m, const mjData* d, int g, mjtNum margin) {
   obj->geom = g;
+  obj->site = -1;
   obj->margin = margin;
   obj->center = mjc_center;
   obj->vertindex = -1;
@@ -864,6 +863,7 @@ void mjc_initCCDObj(mjCCDObj* obj, const mjModel* m, const mjData* d, int g, mjt
 // initialize a CCD object from a site
 void mjc_initCCDObjSite(mjCCDObj* obj, const mjModel* m, const mjData* d, int s, mjtNum margin) {
   obj->geom = -1;
+  obj->site = s;
   obj->margin = margin;
   obj->center = mjc_center;
   obj->vertindex = -1;
@@ -944,15 +944,13 @@ static void mju_rotateFrame(const mjtNum origin[3], const mjtNum rot[9],
 
 
 // return number of contacts supported by a single pass of narrowphase
-static int maxContacts(const mjModel* m, const mjCCDObj* obj1, const mjCCDObj* obj2) {
+int mjc_maxContacts(const mjModel* m, int type1, int type2) {
   // single pass not supported for libccd
   if (mjDISABLED(mjDSBL_NATIVECCD)) {
     return 1;
   }
 
   // always return up to 8 contacts for box-box collision in one pass
-  int type1 = obj1->geom_type;
-  int type2 = obj2->geom_type;
   if (type1 == mjGEOM_BOX && type2 == mjGEOM_BOX) {
     return 8;
   }
@@ -963,8 +961,10 @@ static int maxContacts(const mjModel* m, const mjCCDObj* obj1, const mjCCDObj* o
   }
 
   // geoms with flat faces
-  int hasface1 = (type1 == mjGEOM_BOX || type1 == mjGEOM_MESH || type1 == mjGEOM_CYLINDER);
-  int hasface2 = (type2 == mjGEOM_BOX || type2 == mjGEOM_MESH || type2 == mjGEOM_CYLINDER);
+  int hasface1 = (type1 == mjGEOM_BOX || type1 == mjGEOM_MESH || type1 == mjGEOM_CYLINDER ||
+                  type1 == mjGEOM_HFIELD);
+  int hasface2 = (type2 == mjGEOM_BOX || type2 == mjGEOM_MESH || type2 == mjGEOM_CYLINDER ||
+                  type2 == mjGEOM_HFIELD);
 
   // geoms with only edges
   int hasedge1 = (type1 == mjGEOM_CAPSULE);
@@ -998,7 +998,7 @@ int mjc_SubConvex(const mjModel* m, mjData* d, mjPreContact* con, int g1, int su
   if (sub_g2 >= 0 && obj2.geom_type == mjGEOM_HFIELD) {
     mjc_initHFieldPrism(&obj2, sub_g2);
   }
-  int max_contacts = (sub_g1 >= 0 || sub_g2 >= 0) ? 1 : maxContacts(m, &obj1, &obj2);
+  int max_contacts = mjc_maxContacts(m, obj1.geom_type, obj2.geom_type);
 
   // ellipsoid (including sphere) geoms don't require multiple contacts
   int isellipsoid1 = (obj1.geom_type == mjGEOM_ELLIPSOID || obj1.geom_type == mjGEOM_SPHERE);
@@ -1623,8 +1623,7 @@ mjtNum mjc_hausdorff(mjCCDObj* obj1, mjCCDObj* obj2, int nitermax,
   }
   mjtGeom type1 = (mjtGeom)obj1->geom_type;
   mjtGeom type2 = (mjtGeom)obj2->geom_type;
-  if (type1 < mjGEOM_SPHERE || type1 > mjGEOM_MESH ||
-      type2 < mjGEOM_SPHERE || type2 > mjGEOM_MESH) {
+  if (!mju_isCompactConvexGeom(type1) || !mju_isCompactConvexGeom(type2)) {
     mjERROR("only compact convex shapes are supported, got types %d and %d", type1, type2);
   }
 

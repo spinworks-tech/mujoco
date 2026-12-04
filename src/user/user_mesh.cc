@@ -999,8 +999,8 @@ void mjCMesh::CopyPolygonNormals(mjtNum* arr) {
 
 // set geom size to match mesh
 void mjCMesh::FitGeom(mjCGeom* geom, double center[3]) {
-  // use inertial box
-  if (!model->compiler.fitaabb) {
+  // use inertial box, unless the model of the geom, which may be attached, fits to the aabb
+  if (!geom->compiler->fitaabb) {
     // get inertia box type (shell or volume)
     double* boxsz = GetInertiaBoxPtr();
     switch (geom->type) {
@@ -1502,6 +1502,24 @@ void mjCMesh::Process() {
   // check facenormal size
   if (!facenormal_.empty() && facenormal_.size() != face_.size()) {
     throw mjCError(this, "face data must have the same size as face normal data");
+  }
+
+  // check facetexcoord size and indices
+  if (!facetexcoord_.empty()) {
+    if (texcoord_.empty()) { throw mjCError(this, "facetexcoord specified without texcoord"); }
+    if (facetexcoord_.size() != face_.size()) {
+      throw mjCError(this, "face data must have the same size as face texcoord data");
+    }
+    int nt = ntexcoord();
+    for (int i = 0; i < (int)facetexcoord_.size(); i++) {
+      if (facetexcoord_[i] >= nt || facetexcoord_[i] < 0) {
+        throw mjCError(this,
+                       "in face %d, texcoord index %d does not exist",
+                       nullptr,
+                       i / 3,
+                       facetexcoord_[i]);
+      }
+    }
   }
 
   // no facetexcoord: copy from faces

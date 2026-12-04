@@ -1380,6 +1380,7 @@ static void _resetData(const mjModel* m, mjData* d, unsigned char debug_value) {
   d->efm_active = 0;
   d->nefmK = 0;
   d->nefmcon = 0;
+  d->nefmconK = 0;
   d->nefmT = 0;
   d->nefmA = 0;
   d->nefmdof = 0;
@@ -2170,6 +2171,26 @@ static const char* validateTreeLayout(const mjModel* m) {
 }
 
 
+// return 1 if geom or body contains an unsupported geom type for site distance sensors
+static int hasUnsupportedSitePairGeom(const mjModel* m, mjtObj type, int id) {
+  if (type == mjOBJ_GEOM) {
+    int gtype = m->geom_type[id];
+    return gtype != mjGEOM_PLANE && !mju_isCompactConvexGeom(gtype);
+  }
+  if (type == mjOBJ_BODY) {
+    int start = m->body_geomadr[id];
+    int end = start + m->body_geomnum[id];
+    for (int g = start; g < end; g++) {
+      int gtype = m->geom_type[g];
+      if (gtype != mjGEOM_PLANE && !mju_isCompactConvexGeom(gtype)) {
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+
 // return 1 if the objects of sensor i have the types that its sensor type reads, 0 otherwise;
 // the ids of the objects are validated against these types, assumes they were already validated
 static int validSensorObjects(const mjModel* m, int i) {
@@ -2253,8 +2274,20 @@ static int validSensorObjects(const mjModel* m, int i) {
   case mjSENS_GEOMDIST:
   case mjSENS_GEOMNORMAL:
   case mjSENS_GEOMFROMTO:
-    return (objtype == mjOBJ_BODY || objtype == mjOBJ_GEOM) &&
-           (reftype == mjOBJ_BODY || reftype == mjOBJ_GEOM);
+    if (!((objtype == mjOBJ_BODY || objtype == mjOBJ_GEOM || objtype == mjOBJ_SITE) &&
+          (reftype == mjOBJ_BODY || reftype == mjOBJ_GEOM || reftype == mjOBJ_SITE))) {
+      return 0;
+    }
+    if (m->sensor_refid[i] < 0) {
+      return 0;
+    }
+    if (objtype == mjOBJ_SITE && hasUnsupportedSitePairGeom(m, reftype, m->sensor_refid[i])) {
+      return 0;
+    }
+    if (reftype == mjOBJ_SITE && hasUnsupportedSitePairGeom(m, objtype, m->sensor_objid[i])) {
+      return 0;
+    }
+    return 1;
 
   case mjSENS_CONTACT:
     return (objtype == mjOBJ_UNKNOWN || objtype == mjOBJ_SITE || objtype == mjOBJ_BODY ||
@@ -2356,6 +2389,7 @@ static const char* validateTendons(const mjModel* m) {
     int num = m->tendon_num[i];
     const int* wraptype = m->wrap_type + m->tendon_adr[i];
     const mjtNum* wrapprm = m->wrap_prm + m->tendon_adr[i];
+    const int* wrapobjid = m->wrap_objid + m->tendon_adr[i];
 
     if (type != mjTENDON_FIXED && type != mjTENDON_SPATIAL) {
       return "Invalid model: tendon_type out of bounds.";
@@ -2376,22 +2410,65 @@ static const char* validateTendons(const mjModel* m) {
       }
 
       // spatial tendon: sites and pulleys, a wrapping geom is read together with the sites
-      // before and after it and with an optional side site, whose id is its parameter
+      // before and after it and with an optional side site, whose id is its parameter;
+      // consecutive sphere and cylinder geoms form a chain, read up to the sites around it, which
+      // may start with a spool
       switch ((mjtWrap) wraptype[j]) {
       case mjWRAP_SITE:
       case mjWRAP_PULLEY:
         break;
 
+      case mjWRAP_SPOOL:
+        if (j < num-1 && wraptype[j+1] == mjWRAP_SPHERE) {
+          return "Invalid model: spool wrap followed by a sphere, idlers must be cylinders.";
+        }
+        if (j == 0 || j == num-1 || wraptype[j-1] != mjWRAP_SITE ||
+            (wraptype[j+1] != mjWRAP_SITE && wraptype[j+1] != mjWRAP_CYLINDER)) {
+          return "Invalid model: wrapping geom is not between two sites.";
+        }
+        // the anchor site before a spool must be in the body of the drum
+        if (m->site_bodyid[wrapobjid[j-1]] != m->geom_bodyid[wrapobjid[j]]) {
+          return "Invalid model: anchor site of a spool wrap is not in the drum body.";
+        }
+        // the parameter is the winding angle in qpos0, any finite value
+        if (mju_isBad(wrapprm[j])) {
+          return "Invalid model: winding of a spool wrap out of bounds.";
+        }
+        for (int k=j+1; k < num && wraptype[k] == mjWRAP_CYLINDER; k++) {
+          if (wrapobjid[k] == wrapobjid[j]) {
+            return "Invalid model: geom repeated in a wrapping chain.";
+          }
+        }
+        break;
+
       case mjWRAP_SPHERE:
-      case mjWRAP_CYLINDER:
-        if (j == 0 || j == num-1 || wraptype[j-1] != mjWRAP_SITE || wraptype[j+1] != mjWRAP_SITE) {
+      case mjWRAP_CYLINDER: {
+        int prevgeom = j > 0 && (wraptype[j-1] == mjWRAP_SPHERE ||
+                                 wraptype[j-1] == mjWRAP_CYLINDER ||
+                                 wraptype[j-1] == mjWRAP_SPOOL);
+        int nextgeom = j < num-1 &&
+                       (wraptype[j+1] == mjWRAP_SPHERE || wraptype[j+1] == mjWRAP_CYLINDER);
+        if (j == 0 || j == num-1 || (!prevgeom && wraptype[j-1] != mjWRAP_SITE) ||
+            (!nextgeom && wraptype[j+1] != mjWRAP_SITE)) {
           return "Invalid model: wrapping geom is not between two sites.";
         }
         // the id is rounded by the engine, the range is checked first to reject NaN
         if (!(wrapprm[j] >= -1 && wrapprm[j] < m->nsite) || mju_round(wrapprm[j]) >= m->nsite) {
           return "Invalid model: side site of a wrapping geom out of bounds.";
         }
+        // a chain is made of cylinders with side sites, each geom appears once
+        if ((prevgeom || nextgeom) &&
+            (wraptype[j] != mjWRAP_CYLINDER || mju_round(wrapprm[j]) < 0)) {
+          return "Invalid model: geom in a wrapping chain is not a cylinder with a side site.";
+        }
+        for (int k=j+1; k < num && (wraptype[k] == mjWRAP_SPHERE || wraptype[k] == mjWRAP_CYLINDER);
+             k++) {
+          if (wrapobjid[k] == wrapobjid[j]) {
+            return "Invalid model: geom repeated in a wrapping chain.";
+          }
+        }
         break;
+      }
 
       default:
         return "Invalid model: wrap_type of a spatial tendon out of bounds.";
@@ -3131,6 +3208,33 @@ const char* mj_validateReferences(const mjModel* m) {
       }
     }
     int dim = m->flex_dim[f];
+    if (dim == 1 && m->flex_bendingadr[f] >= 0) {
+      mjtNum nhinge = m->flex_bending[m->flex_bendingadr[f]];
+      if (!(nhinge >= 0 && nhinge < (1 << 28))) {
+        return "Invalid model: rod hinge count out of bounds.";
+      }
+      mjtSize nbend = boundedProduct((int)nhinge, mjROD_HINGE_SIZE, INT_MAX - 1);
+      if (nbend < 0 || !validRange(m->flex_bendingadr[f], 1 + nbend, m->nflexbending)) {
+        return "Invalid model: flex_bendingadr out of bounds.";
+      }
+      int nvert = m->flex_vertnum[f];
+      const mjtNum* bend = m->flex_bending + m->flex_bendingadr[f] + 1;
+      for (int h=0; h < (int)nhinge; h++) {
+        const mjtNum* hinge = bend + (mjtSize)mjROD_HINGE_SIZE * h;
+        for (int k=0; k < 3; k++) {
+          if (!(hinge[k] >= 0 && (double)hinge[k] < (double)nvert)) {
+            return "Invalid model: rod hinge vertex out of bounds.";
+          }
+        }
+        if (hinge[3] != -1 && !(hinge[3] >= 0 && (double)hinge[3] < (double)nvert)) {
+          return "Invalid model: rod hinge vertex out of bounds.";
+        }
+        if (hinge[3] < 0 &&
+            hinge[7] != -1 && !(hinge[7] >= 0 && (double)hinge[7] < (double)m->njnt)) {
+          return "Invalid model: rod twist joint out of bounds.";
+        }
+      }
+    }
     mjtSize nplastic = 0;
     if (m->flex_interp[f] > 0) {
       nplastic = 6 * (mjtSize)ncell;
@@ -3145,10 +3249,6 @@ const char* mj_validateReferences(const mjModel* m) {
       nplastic = 3 * 2 * (nyz + nxz + nxy);
     } else if (dim == 1) {
       if (m->flex_plasticadr[f] >= 0 && m->flex_bendingadr[f] >= 0) {
-        mjtNum nhinge = m->flex_bending[m->flex_bendingadr[f]];
-        if (!(nhinge >= 0 && nhinge < (1 << 28))) {
-          return "Invalid model: rod hinge count out of bounds.";
-        }
         nplastic = mj_rodStateSize(m, f);
       }
     } else {
@@ -3187,19 +3287,28 @@ const char* mj_validateReferences(const mjModel* m) {
       if (m->geom_dataid[i] >= m->nmesh || m->geom_dataid[i] < 0) {
         return "Invalid model: geom_dataid out of bounds.";
       }
+      if (m->mesh_vertnum[m->geom_dataid[i]] <= 0) {
+        return "Invalid model: mesh geom references empty mesh.";
+      }
     } else if (m->geom_type[i] == mjGEOM_SDF) {
       if (m->geom_dataid[i] >= m->nmesh || m->geom_dataid[i] < -1) {
         return "Invalid model: geom_dataid out of bounds.";
       }
+      if (m->geom_dataid[i] >= 0 && m->mesh_vertnum[m->geom_dataid[i]] <= 0) {
+        return "Invalid model: SDF geom references empty mesh.";
+      }
     }
   }
   for (int i=0; i < m->nsite; i++) {
-    if (m->site_type[i] < 0 || m->site_type[i] >= mjNGEOMTYPES) {
+    if (!mju_isCompactConvexGeom(m->site_type[i])) {
       return "Invalid model: site_type out of bounds.";
     }
     if (m->site_type[i] == mjGEOM_MESH) {
-      if (m->site_dataid[i] >= m->nmesh || m->site_dataid[i] < -1) {
+      if (m->site_dataid[i] >= m->nmesh || m->site_dataid[i] < 0) {
         return "Invalid model: site_dataid out of bounds.";
+      }
+      if (m->mesh_vertnum[m->site_dataid[i]] <= 0) {
+        return "Invalid model: mesh site references empty mesh.";
       }
     }
   }
@@ -3371,6 +3480,7 @@ const char* mj_validateReferences(const mjModel* m) {
   }
   for (int i=0; i < m->nwrap; i++) {
     int wrap_objid = m->wrap_objid[i];
+    int bodyid;
     switch ((mjtWrap) m->wrap_type[i]) {
     case mjWRAP_NONE:
     case mjWRAP_PULLEY:
@@ -3390,6 +3500,18 @@ const char* mj_validateReferences(const mjModel* m) {
     case mjWRAP_CYLINDER:
       if (wrap_objid >= m->ngeom || wrap_objid < 0) {
         return "Invalid model: wrap_objid out of bounds.";
+      }
+      break;
+    case mjWRAP_SPOOL:
+      if (wrap_objid >= m->ngeom || wrap_objid < 0) {
+        return "Invalid model: wrap_objid out of bounds.";
+      }
+
+      // the last joint of the geom's body is the hinge of the spool
+      bodyid = m->geom_bodyid[wrap_objid];
+      if (m->body_jntnum[bodyid] < 1 ||
+          m->jnt_type[m->body_jntadr[bodyid] + m->body_jntnum[bodyid] - 1] != mjJNT_HINGE) {
+        return "Invalid model: spool wrap geom is not on a body with a hinge joint.";
       }
       break;
     }
@@ -3583,6 +3705,13 @@ const char* mj_validateReferences(const mjModel* m) {
         return "Invalid model: invalid tuple_objid";
       }
     }
+  }
+
+  if (m->opt.fricmix < mjFRICMIX_MAX || m->opt.fricmix > mjFRICMIX_MIN) {
+    return "Invalid model: opt.fricmix out of bounds.";
+  }
+  if (m->opt.solmix < mjSOLMIX_AVERAGE || m->opt.solmix > mjSOLMIX_SERIES) {
+    return "Invalid model: opt.solmix out of bounds.";
   }
 
   // consistency between fields, in functions which assume that all of the above is valid
