@@ -53,6 +53,23 @@
 // Froude-Krylov force depend on position and time only and stay explicit; a geom above the water adds
 // nothing.
 //
+// Ropes (fork change 17). A rope (a flex of dim 1, a flexcomp dim="1") has no geoms, so the water acts on
+// it through hydro_flex.c: buoyancy, the Froude-Krylov force and drag per edge half, on the body of each
+// vertex, and the same velocity derivative. hydroWorldCompute and hydroWorldDerivative call it after the
+// geoms; a model without a rope has no rope elements and gets exactly the forces it had before.
+//
+// Water bodies (fork change 19). The attribute `surfaces` replaces the one flat surface under the whole world
+// by several bodies of water, each a mean surface height and a region of cells of the terrain (hydro_surfaces.c
+// has the model and the layout of the numbers). A geom is in the body that holds the centre of its volume
+// (the polyhedron's centroid, or the origin of an ellipsoid or sphere), taken at the geom's own pose, not
+// at the centroid of its submerged part: the choice does not depend on the water, so it is the same for the
+// buoyancy, the drag and their derivative. The geom is then clipped by that body's mean surface (the plane
+// z = level, or the tangent plane of the waves over it) as without bodies; the part of the geom that
+// hangs over the edge of the body is not cut off. A geom whose centre is on dry ground or off the grid
+// gets no water forces at all, however much of it reaches over a body. The waves, their depth decay and
+// the ropes take the same level. The density and the current are the world instance's, one for all bodies.
+// Without the attribute nothing here is read and the forces are those of one flat surface, bit for bit.
+//
 // Submerged volume
 //   Sphere and ellipsoid: exact. The ellipsoid is the image of the unit ball under x = p + R S u, so the
 //   plane of the surface becomes a plane in u, the submerged part is a spherical cap, and the cap's
@@ -108,6 +125,9 @@
 #include <stdint.h>
 
 #include <mujoco/mujoco.h>
+#include "hydro_drag.h"
+#include "hydro_flex.h"
+#include "hydro_surfaces.h"
 #include "hydro_world.h"
 
 _Static_assert(sizeof(mjtNum) == sizeof(uint64_t), "hydroSqrt reads the bits of an mjtNum as a 64-bit integer");
@@ -119,7 +139,8 @@ enum { kSides = 24, kRings = 6, kMaxPoints = 2 * kRings + 2 };
 
 // MuJoCo's default fluidcoef (the geom attribute): blunt drag, slender drag, angular drag, Kutta lift,
 // Magnus lift. user_init.c:151-155 (mjs_defaultGeom), documented in XMLreference.rst (geom, fluidcoef).
-static const mjtNum kDefaultCoef[5] = {0.5, 0.25, 1.5, 1.0, 1.0};
+// Not static: the rope elements of hydro_flex.c use them too (hydro_drag.h).
+const mjtNum kDefaultCoef[5] = {0.5, 0.25, 1.5, 1.0, 1.0};
 
 // The smallest denominator of the added-mass formulas, as in engine_setconst.c:196.
 static const mjtNum kBoundEps = 1e-14;
@@ -153,8 +174,11 @@ struct HydroWorld {
   mjtNum surface;
   mjtNum current[3];
   const HydroWaves* waves;  // NULL for calm water; owned by the plugin instance
+  const HydroSurfaces* surfaces;  // NULL for one flat surface; owned by the plugin instance (fork change 19)
   int ngeom;
   HydroGeom* geom;        // ordered by body, in the same block as the world
+  int nflex;              // the rope elements (hydro_flex.c), in the same block as the world
+  HydroFlexElem* flex;
 };
 
 // One wave component.
@@ -985,8 +1009,8 @@ static mjtNum hydroMaxMoment(const mjtNum size[3], int dir) {
 // Lift and drag on the ellipsoid with semi-axes `size` moving with lvel through water of the given
 // density (mj_viscousForces, engine_passive.c, with fluid_viscosity = 0): Magnus and Kutta lift, blunt
 // and slender drag, and angular drag. coef = blunt, slender, angular, Kutta, Magnus.
-static void hydroViscousForces(const mjtNum lvel[6], mjtNum density, const mjtNum size[3],
-                               const mjtNum coef[5], mjtNum lfrc[6]) {
+void hydroViscousForces(const mjtNum lvel[6], mjtNum density, const mjtNum size[3], const mjtNum coef[5],
+                        mjtNum lfrc[6]) {
   const mjtNum blunt = coef[0], slender = coef[1], angular = coef[2], kutta = coef[3], magnus = coef[4];
   const mjtNum* ang_vel = lvel;
   const mjtNum* lin_vel = lvel + 3;
@@ -1098,8 +1122,8 @@ static void hydroAddedMassDerivative(const mjtNum lvel[6], mjtNum density, const
 //     d/du = kappa |u| (I + 2 v n^T - 2 n v^T - diag(a, b, c) + (v - n) (n - C m - v)^T)
 //   At |u| <= mjMINVAL hydroViscousForces sets v = 0 and its linear terms vanish with u, so they add
 //   nothing.
-static void hydroViscousDerivative(const mjtNum lvel[6], mjtNum density, const mjtNum size[3],
-                                   const mjtNum coef[5], mjtNum B[36]) {
+void hydroViscousDerivative(const mjtNum lvel[6], mjtNum density, const mjtNum size[3], const mjtNum coef[5],
+                            mjtNum B[36]) {
   const mjtNum blunt = coef[0], slender = coef[1], angular = coef[2], kutta = coef[3], magnus = coef[4];
   const mjtNum* ang_vel = lvel;
   const mjtNum* lin_vel = lvel + 3;
@@ -1323,7 +1347,8 @@ static int hydroFillGeom(const mjModel* m, const char* instance_name, int geom, 
 }
 
 HydroWorld* hydroWorldCreate(const mjModel* m, int instance, const char* instance_name, mjtNum density,
-                             mjtNum surface, const mjtNum current[3], const HydroWaves* waves) {
+                             mjtNum surface, const mjtNum current[3], const HydroWaves* waves,
+                             const HydroSurfaces* surfaces) {
   const int plugin_slot = m->plugin[instance];
 
   // first pass: how many geoms, vertices and faces
@@ -1341,7 +1366,11 @@ HydroWorld* hydroWorldCreate(const mjModel* m, int instance, const char* instanc
     }
   }
 
+  // the rope elements (fork change 17)
+  const int nflex = hydroFlexCount(m, instance_name);
+
   const size_t bytes = sizeof(HydroWorld) + sizeof(HydroGeom) * (size_t)ngeom +
+                       sizeof(HydroFlexElem) * (size_t)nflex +
                        sizeof(mjtNum) * 3 * (size_t)nvert + sizeof(int) * 3 * (size_t)nface;
   HydroWorld* world = (HydroWorld*)mju_malloc(bytes);
   if (!world) {
@@ -1352,9 +1381,13 @@ HydroWorld* hydroWorldCreate(const mjModel* m, int instance, const char* instanc
   world->surface = surface;
   for (int k = 0; k < 3; k++) world->current[k] = current[k];
   world->waves = waves;
+  world->surfaces = surfaces;
   world->ngeom = ngeom;
   world->geom = (HydroGeom*)(world + 1);
-  mjtNum* vert = (mjtNum*)(world->geom + ngeom);
+  world->nflex = nflex;
+  world->flex = (HydroFlexElem*)(world->geom + ngeom);
+  hydroFlexFill(m, world->flex);
+  mjtNum* vert = (mjtNum*)(world->flex + nflex);
   int* face = (int*)(vert + 3 * nvert);
 
   // second pass: the cache of each geom, ordered by body
@@ -1392,18 +1425,25 @@ static mjtNum hydroGeomWater(const mjModel* m, const mjData* d, const HydroWorld
   const mjtNum* pos = d->geom_xpos + 3 * g->geom;
   const mjtNum* rot = d->geom_xmat + 9 * g->geom;
 
-  // the surface: the tangent plane of the waves at the geom origin, or the calm plane z = surface
+  // the mean surface: the one of the body of water that holds the centre of the geom's volume (fork change
+  // 19), or the world's. A geom whose centre is on dry ground or off the grid has no water.
+  mjtNum mean = world->surface;
+  if (world->surfaces) {
+    mjtNum middle[3];
+    mju_mulMatVec3(middle, rot, g->center);
+    if (!hydroSurfaceAt(world->surfaces, pos[0] + middle[0], pos[1] + middle[1], &mean)) return 0;
+  }
+
+  // the surface: the tangent plane of the waves at the geom origin, or the calm plane z = mean
   mjtNum elevation, slope[2];
-  const int wavy = world->waves && hydroWaveAt(world->waves, world->surface, d->time, pos, &elevation, slope,
-                                               NULL, NULL);
+  const int wavy = world->waves && hydroWaveAt(world->waves, mean, d->time, pos, &elevation, slope, NULL, NULL);
   const mjtNum submerged = wavy ? hydroSubmergedTilted(g, pos, rot, elevation, slope, centroid)
-                                : hydroSubmerged(g, pos, rot, world->surface, centroid);
+                                : hydroSubmerged(g, pos, rot, mean, centroid);
   if (!(submerged > 0)) return submerged;
 
   // the orbital velocity and acceleration of the water at the centroid, where a wave zone reaches it
   mjtNum orbital[3];
-  *moving = world->waves && hydroWaveAt(world->waves, world->surface, d->time, centroid, NULL, NULL,
-                                        orbital, orbital_accel);
+  *moving = world->waves && hydroWaveAt(world->waves, mean, d->time, centroid, NULL, NULL, orbital, orbital_accel);
 
   // the velocity relative to the water
   mjtNum lwater[3];
@@ -1541,6 +1581,14 @@ void hydroWorldCompute(const mjModel* m, mjData* d, const HydroWorld* world) {
       touched |= hydroGeomForces(m, d, world, world->geom + i, d->xipos + 3 * body, force, torque);
     }
   }
+
+  // the ropes (fork change 17)
+  if (world->nflex) {
+    const HydroWater water = {world->density, world->surface,
+                              {world->current[0], world->current[1], world->current[2]}, world->waves,
+                              world->surfaces};
+    hydroFlexCompute(m, d, &water, world->nflex, world->flex);
+  }
 }
 
 void hydroWorldDerivative(const mjModel* m, mjData* d, const HydroWorld* world) {
@@ -1560,5 +1608,13 @@ void hydroWorldDerivative(const mjModel* m, mjData* d, const HydroWorld* world) 
     if (i < world->ngeom) {
       touched |= hydroGeomDerivative(m, d, world, world->geom + i, d->xipos + 3 * body, D);
     }
+  }
+
+  // the ropes (fork change 17)
+  if (world->nflex) {
+    const HydroWater water = {world->density, world->surface,
+                              {world->current[0], world->current[1], world->current[2]}, world->waves,
+                              world->surfaces};
+    hydroFlexDerivative(m, d, &water, world->nflex, world->flex);
   }
 }

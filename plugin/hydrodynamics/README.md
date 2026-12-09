@@ -1,7 +1,8 @@
 # robosim.hydrodynamics
 
 A MuJoCo passive-force plugin for bodies in water: buoyancy, linear and quadratic damping, the
-added-mass Coriolis terms, a constant current, and linear waves inside wave zones (see Waves). It adds
+added-mass Coriolis terms, a constant current, linear waves inside wave zones (see Waves), and several
+bodies of water, each its own level over a region of terrain cells (see Water bodies). It adds
 to `qfrc_passive` (`mjPLUGIN_PASSIVE`)
 through `mj_applyFT`, so it acts like MuJoCo's own passive forces. MuJoCo's built-in fluid model
 (`density` / `viscosity` in `<option>`) stays off; this plugin replaces it for the bodies that use it.
@@ -57,10 +58,11 @@ rejects an attribute name that is not in the table.
 | attribute | unit | default | meaning |
 | --- | --- | --- | --- |
 | `density` | kg/m^3 | 1000 | water density, greater than 0 |
-| `surface` | m | 0 | world height (z) of the flat water surface |
+| `surface` | m | 0 | world height (z) of the flat water surface; not read when `surfaces` is set |
 | `current` | m/s | 0 0 0 | world-frame velocity of the water, 3 numbers |
 | `waves` | m, rad/m, rad/s, rad | none (calm water) | 7 numbers per wave component: `zone a k omega dx dy phase` (see Waves) |
 | `wave_zones` | m | none | the zones the waves are confined to: per zone its fade width, its convex pieces and its boundary edges (see Waves) |
+| `surfaces` | m | none (one flat surface at `surface`) | the bodies of water: the grid `x0 y0 cell columns rows`, then per body `level nRuns` and per run `row column count` (see Water bodies) |
 | `volume` | m^3 | 0 | displaced volume of the fully submerged body, at least 0. 0 means no buoyancy |
 | `buoyancy_center` | m | 0 0 0 | centre of buoyancy in the body frame, 3 numbers |
 | `height` | m | none | vertical extent of the body. Required (greater than 0) when `volume` is above 0 |
@@ -68,7 +70,7 @@ rejects an attribute name that is not in the table.
 | `quadratic_damping` | N s^2/m^2, N m s^2/rad^2 | 0 x6 | 6 numbers at least 0: surge sway heave roll pitch yaw |
 | `added_mass` | kg, kg m^2 | 0 x6 | 6 numbers at least 0: surge sway heave roll pitch yaw |
 
-Water values (`density`, `surface`, `current`, `waves`, `wave_zones`) are attributes of the instance,
+Water values (`density`, `surface`, `current`, `waves`, `wave_zones`, `surfaces`) are attributes of the instance,
 so give the same values to every instance that should see the same water. A scene that changes its water writes the values
 into the MJCF before it compiles.
 
@@ -432,18 +434,134 @@ The plugin uses no C library function (the Linux and Windows builds are freestan
 - The square root of the distance to a zone's edge is the plugin's `hydroSqrt`, within 1 ulp of the C
   library's `sqrt` on [0, 1e4].
 
+## Ropes
+
+Fork change 17. MuJoCo 4 has no cable plugin: a rope is a `flexcomp` of `dim="1"` (a chain of vertex
+bodies with slide joints, the flex between them and, with `<edge equality="true"/>`, the constraint that
+keeps each edge its length). A rope has no geom, so the geoms of world mode never saw it and the water
+did not act on it. The world instance now acts on every flex of dim 1 that has a radius:
+
+```xml
+<body name="hook" pos="0 0 1">
+  <flexcomp name="rope" type="grid" dim="1" count="21 1 1" spacing="0.5 1 1" pos="5 0 0"
+            radius="0.01" mass="5">
+    <edge equality="true"/>
+    <pin id="0"/>
+  </flexcomp>
+</body>
+```
+
+The rope's edge is a cylinder of the flex's `radius` and the edge's rest length `L0`
+(`flexedge_length0`), split in two halves: each end vertex gets the half next to it, a segment from the
+vertex to the midpoint of the edge of volume `pi r^2 L0 / 2`, and the water's force on it acts on the
+body of that vertex. A vertex with several edges has one element per edge. An element whose body is
+welded to the world or is a mocap body is skipped.
+
+On one element, with the water cut as for a geom (the plane `z = surface`, or the tangent plane of the
+wave at the element's centre where a wave zone reaches it):
+
+- Buoyancy `rho f V g`, upward, at the centroid of the submerged part; `f` is the fraction of the
+  element's length under the plane, exact for the straight element. In a wave the Froude-Krylov force
+  acts too. The radius is neglected in the cut (an error at the cut only, of the order of `r` times the
+  slope of the element to the plane).
+- Drag from MuJoCo's ellipsoid fluid model, with the default coefficients, for the ellipsoid of
+  semi-axes `(r, r, L0/4)` whose long axis lies along the element, on the velocity of the vertex's point
+  relative to the water (the current, and the orbital velocity in a wave), scaled by `f`. A vertex is a
+  point mass, so the element has no angular velocity: no Magnus lift and no angular drag (the Kutta lift
+  stays). The ellipsoid's cross-flow area is `pi/4` of the cylinder's, as for a capsule geom in MuJoCo's
+  own model, so the rope's drag across the flow is that of the ellipsoid, not of a cylinder.
+- The velocity derivative goes to `qDeriv` as for a geom (a 3 x 3 block per element, moved to the
+  body's centre of mass), so the `implicit` and `implicitfast` integrators treat the drag implicitly.
+  Buoyancy stays explicit.
+
+Limits. The water does not act on a flex of dim 2 or 3 (the plugin warns once at creation, naming the
+flex) or on a rope with radius 0. There is no added-mass inertia for a rope (a vertex has none; the
+rope's own mass is its mass). The rope's volume is the rest volume: a stretched edge does not displace
+more. The air has no drag on a rope, because MuJoCo's own medium model needs geoms: a rope above the
+surface swings without damping. The drag coefficients are MuJoCo's defaults, not a measured rope's.
+The Unity package imports the `flexcomp` element (`MjFlexcomp`, fork change 18) and writes it back; the
+compiled form that MuJoCo saves (`<deformable><flex>` with the vertex bodies written out) is not
+imported.
+
+## Water bodies
+
+Fork change 19. The water of an environment is not one flat surface under everything: a lake at 12 m and a
+sea at 0 m can be in the same scene. The attribute `surfaces` replaces the one surface at `surface` by a list
+of bodies of water, each a mean surface height and the region of the world plane it lies over. The region is a
+set of cells of a grid of square cells: the cells of the environment's terrain whose ground the body's level
+floods (the game's flood fill, `WaterBodies.cs`). One density and one current are the instance's, for all
+bodies, and the waves are the instance's, one list of zones for all bodies, as before.
+
+```xml
+<config key="surfaces" value="-1 -1 0.5 8 4
+                              0.1 4   0 0 4  1 0 4  2 0 4  3 0 4
+                              0.4 4   0 5 3  1 5 3  2 5 3  3 5 3"/>
+```
+
+Layout of the numbers (MuJoCo world frame, separated by blanks):
+
+| numbers | meaning |
+| --- | --- |
+| `x0 y0 cell columns rows` | the grid: the corner with the smallest x and y [m], the side of a cell [m] (greater than 0), and the number of cells along x and along y (whole, at least 1) |
+| per body: `level nRuns` | the height of its mean surface [m] (any number), and its number of runs (whole, at least 1) |
+| per run: `row column count` | `count` cells of one row of the grid, from `column` (whole; `0 <= row < rows`, `0 <= column`, `1 <= count`, `column + count <= columns`) |
+
+The cell `(column, row)` is the square from `(x0 + column cell, y0 + row cell)` to the corner a cell further
+along both. For a terrain centred on the origin `x0 = -columns cell / 2` and `y0 = -rows cell / 2` (the
+game's z is MuJoCo's y). A cell belongs to at most one body. The plugin refuses the model, with a warning that
+names the body and the number, for a grid that is not a whole number of cells of a size above 0, a run count
+that does not fit the numbers, a run outside the grid, and a cell that two bodies (or one body twice) hold. A
+grid with no body is valid: there is no water anywhere. At most 65535 bodies and 4194304 cells (2 bytes for
+each cell are kept) are read; the game writes at most 16 bodies.
+
+Which body a point is in. `hydroSurfaceAt(x, y)` finds the cell that holds `(x, y)` and its body, or none: no
+body at a point on dry ground or off the grid. A cell is the half-open square of its corner, so a point on the
+edge between two cells is in the cell with the larger coordinates, and a point on the far edge of the grid is in
+the last cell, as `WaterBodies.TryCellAt` has it. Bodies of water are never next to each other by an edge of
+their cells (the ground between them is dry, or one would flood the other), so a point has one body or none.
+
+What acts where.
+
+- A geom (world mode) is in the body that holds the centre of its volume: the polyhedron's centroid in the
+  geom frame at the geom's own pose, or the geom origin of a sphere or an ellipsoid. It is not the centroid of
+  the submerged part, so the choice does not depend on the water, and is the same for the buoyancy, the drag
+  and their derivative. The geom is clipped by that body's mean surface (the plane `z = level`, or the tangent
+  plane of the waves over it) as for one flat surface. The part of the geom that hangs over the edge of its body is not cut off: a geom that
+  stands with its centre in the body floats with all of its volume under the level, even where it reaches
+  over dry ground, and one whose centre is on dry ground gets no water forces at all, however much of it
+  reaches over water. A geom off the grid gets none either.
+- A rope element is in the body that holds its centre, with the same rules.
+- The centre of buoyancy `p` of a body with an instance of its own is in the body that holds `(p_x, p_y)`: that
+  body's level is `surface` for its submerged fraction and its waves. Where no body holds `p` there is no
+  buoyancy and no wave at `p`; the damping and the added mass are not water forces here and stay as they are in
+  every state (a body above the surface keeps them as well).
+- The waves, their depth decay `exp(k min(z - s, 0))` and the water's velocity use the body's level as the mean
+  surface `s`.
+
+Without `surfaces` nothing here is read, and the forces are those of one flat surface, bit for bit; one body
+that covers the whole grid is the flat surface of its level, bit for bit (both are tested).
+
+Limits. The wave zones are one list for the instance, so a game that raises waves on several bodies writes
+one zone list and its footprints (the game takes the first body's level as the reference for them). The level of
+a body does not change in time; a tide is not modelled. A geom or an element that moves from one body to another
+(or onto dry ground) changes its force at once, with no blend over the edge: the decision is by one point.
+
 ## Files
 
 | file | content |
 | --- | --- |
 | `hydrodynamics.c`, `hydrodynamics.h` | the plugin and `hydroRegisterPlugin()`; the per-body model |
 | `hydro_world.c`, `hydro_world.h` | the world mode: geom selection, submerged volume, buoyancy and drag per geom; the waves of both modes |
+| `hydro_flex.c`, `hydro_flex.h` | the ropes (flexes of dim 1) in world mode: elements, buoyancy, drag and its velocity derivative |
+| `hydro_surfaces.c`, `hydro_surfaces.h` | the bodies of water (attribute `surfaces`): parse, check, and the lookup of the body that holds a point |
+| `hydro_drag.h` | the viscous drag of the ellipsoid model, shared by `hydro_world.c` and `hydro_flex.c` |
 | `register.c` | registers the plugin when the library loads (`mjPLUGIN_LIB_INIT`; on Windows without the C runtime, from `DllMain`) |
 | `CMakeLists.txt` | builds target `hydrodynamics` into `mujoco_plugin/` with the other plugins |
 | `BUILD.bazel` | the same for Bazel |
 
 The Unity package loads the library before it compiles a model (`MjPluginLibraries`) and keeps the
-`<plugin>` elements through import and scene generation (`MjPluginInstance`).
+`<plugin>` elements through import and scene generation (`MjPluginInstance`), and the `<flexcomp>`
+element of a rope (`MjFlexcomp`).
 
 ## Build
 
@@ -511,17 +629,17 @@ shipped ones (with `--no-undefined`, linking the shipped `libmujoco.so.4.0.1` no
 `mjd_addBodyVelDeriv`).
 
 ```
-for f in hydrodynamics hydro_world register; do
+for f in hydrodynamics hydro_world hydro_flex hydro_surfaces register; do
   $L/clang --target=x86_64-linux-gnu -ffreestanding -fPIC -O2 -std=c11 -fvisibility=hidden \
     -fno-stack-protector -fno-plt -Wall -Wextra -isystem shim -I $MJ/include -I $S -c $S/$f.c -o $f.o
 done
 ld.lld -shared -soname librobosim_hydrodynamics.so --hash-style=gnu -z noexecstack -z relro -z now \
-  --no-undefined hydrodynamics.o hydro_world.o register.o $P/Linux/libmujoco.so.4.0.1 \
+  --no-undefined hydrodynamics.o hydro_world.o hydro_flex.o hydro_surfaces.o register.o $P/Linux/libmujoco.so.4.0.1 \
   -o $P/Linux/librobosim_hydrodynamics.so
 ```
 
 On a Linux machine a normal toolchain should work too (not run): `gcc -shared -fPIC -O2 -std=c11 -fvisibility=hidden -I $MJ/include
--I $S $S/hydrodynamics.c $S/hydro_world.c $S/register.c -L <dir of libmujoco.so> -lmujoco -o librobosim_hydrodynamics.so`.
+-I $S $S/hydrodynamics.c $S/hydro_world.c $S/hydro_flex.c $S/hydro_surfaces.c $S/register.c -L <dir of libmujoco.so> -lmujoco -o librobosim_hydrodynamics.so`.
 The library has `libmujoco.so.4.0.1` as its only dependency, which the loader finds by name among the
 libraries the process already loaded.
 
@@ -533,15 +651,15 @@ of the shipped `mujoco.dll`; the build has no C runtime (`HYDRO_NO_CRT` makes `r
 $L/llvm-readobj --coff-exports $P/Windows/mujoco/bin/mujoco.dll | sed -n 's/^ *Name: //p' > names.txt
 (echo "LIBRARY mujoco.dll"; echo "EXPORTS"; cat names.txt) > mujoco.def
 $L/llvm-dlltool -m i386:x86-64 -d mujoco.def -l mujoco.lib
-for f in hydrodynamics hydro_world register; do
+for f in hydrodynamics hydro_world hydro_flex hydro_surfaces register; do
   $L/clang --target=x86_64-pc-windows-msvc -ffreestanding -DHYDRO_NO_CRT -O2 -std=c11 \
     -fno-stack-protector -Wall -Wextra -isystem shim -I $MJ/include -I $S -c $S/$f.c -o $f.obj
 done
 lld-link /dll /nodefaultlib /machine:x64 /entry:DllMain /subsystem:windows /nologo /opt:ref /opt:icf \
-  /out:$P/Windows/mujoco/bin/robosim_hydrodynamics.dll hydrodynamics.obj hydro_world.obj register.obj mujoco.lib
+  /out:$P/Windows/mujoco/bin/robosim_hydrodynamics.dll hydrodynamics.obj hydro_world.obj hydro_flex.obj hydro_surfaces.obj register.obj mujoco.lib
 ```
 
-With Visual Studio the usual build should work (not run), without `HYDRO_NO_CRT`: `cl /LD /O2 /std:c11 /I %MJ%\include /I %S% %S%\hydrodynamics.c %S%\hydro_world.c %S%\register.c
+With Visual Studio the usual build should work (not run), without `HYDRO_NO_CRT`: `cl /LD /O2 /std:c11 /I %MJ%\include /I %S% %S%\hydrodynamics.c %S%\hydro_world.c %S%\hydro_flex.c %S%\hydro_surfaces.c %S%\register.c
 mujoco.lib /Fe:robosim_hydrodynamics.dll` (the `mujoco.lib` that ships with MuJoCo).
 
 ### Unity import settings
@@ -718,6 +836,44 @@ Velocity derivative (fork change 15), macOS arm64:
   loaded. In the running Editor, `lsof` lists only `Plugins/Osx/mujoco.dylib` and
   `Plugins/Osx/librobosim_hydrodynamics.dylib` among the MuJoCo images.
 
+Ropes, macOS arm64, MuJoCo 4.0.1 (fork build) under `implicitfast`, time step 0.002 s:
+
+- `hydrodynamics_test` (ctest, the plugin library of this folder): the three rope tests pass with the
+  four older ones, 7 of 7. A rope hanging from a moving body, with a wave: the finite-difference
+  velocity derivative equals the analytic one that the plugin writes. A rope tilted across the surface:
+  the summed vertical force is `rho g pi r^2 L_sub` of the submerged length, within 1e-9 relative.
+  A rope moving at 1 m/s across still water, gravity 0: the summed force is
+  `-0.5 rho (pi/4)(2 r L)` (u = 1 m/s), within 1e-9 relative. The three tests fail with the library of the commit before (it applies no force to a rope)
+  and the four older ones pass with it.
+- A 10 m rope (21 points, radius 0.01 m, 5 kg, `<edge equality="true"/>`, first point pinned) that
+  starts horizontal 1 m above the surface, pinned to a fixed body: after 40 s it hangs straight down,
+  the tip at z = -9.02 m, all values finite, the largest speed 0.024 m/s and the largest edge strain
+  0.64 %. The same rope without the plugin is still swinging after 40 s (tip at x = 8.23, z = -4.48,
+  speed 1.75 m/s, largest edge strain 44.8 %).
+- The same rope pinned to a free box (20 kg, 0.2 m) that falls from 2 m above the surface to a floor 14 m
+  below it: the box is under the surface at 0.64 s with and without the plugin, and reaches the floor
+  after 9.36 s with the plugin and after 1.80 s without it.
+
+Water bodies (fork change 19), macOS arm64, MuJoCo 4.0.1 (fork build): the 10 tests of
+`hydrodynamics_surfaces_test` and 2 cases added to `hydrodynamics_test` (ctest, the plugin library of this
+folder); with the 7 older tests of `hydrodynamics_test`, which pass unchanged, 19 of 19. Two bodies of water (0.1 m and 0.4 m) and a dry column on an 8 x 4 grid of 0.5 m:
+a box at each level floats with `rho g A depth` within 1e-9 relative; a box fully under the higher level and
+one over the lower level get `rho g V` and 0; a box on dry ground and a box off the grid at each side get
+exactly 0 force while moving (no drag either); a box whose centre is in a body and whose end reaches 0.25 m
+over dry ground gets the buoyancy of its whole 0.6 m, and one whose centre is on dry ground and whose end
+reaches 0.3 m over water gets 0; spheres centred on the edge between two cells are in the cell with the larger
+coordinates (the dry one: 0; the 0.4 m one: `rho g` half a sphere), a sphere on the first and on the far edge of
+the grid is in the first and the last cell, and one 0.0001 m beyond is off the grid. A body's own instance floats
+at half its volume where the surface is at its centre of buoyancy, at its full volume 0.3 m under the surface,
+and not at all on dry ground, with the same damping force on all. A rope of 1 m, 0.5 m under the surface,
+half over a body: `rho g pi r^2` times 0.5 m, within 1e-9 relative; a rope at 0.3 m over the 0.4 m body is
+under its surface. One body over the whole grid gives the same `qfrc_passive` as `surface`, bit for bit, in world
+mode and for a body's own instance, with a current and waves. The finite-difference check of the velocity
+derivative (the one of Velocity derivative) passes with two bodies at different levels, one body whose geoms
+are in the two of them, and for the hanging rope. Ten malformed lists are refused with the warning that names
+the fault. With the geoms cut at the instance's `surface` instead of the body's level, 4 of the 10 tests of
+`hydrodynamics_surfaces_test` fail.
+
 ## Not verified
 
 - The Bazel build: `test/plugin/hydrodynamics/BUILD.bazel` follows the other tests but was not built;
@@ -736,8 +892,19 @@ Velocity derivative (fork change 15), macOS arm64:
   its own is bit-identical with and without a world instance (new library on both sides), and the
   harness shows the per-body numbers above; there is no run of the previous library against this one
   on the same per-body model.
+- Water bodies: the library with `surfaces` was built and run on macOS arm64 only (the libraries in
+  `Plugins/Linux` and `Plugins/Windows` have no `surfaces`, and MuJoCo rejects an attribute that a plugin does
+  not list). No scene with more than two bodies of water, with waves over a body's level, or with a
+  body on a terrain read from a real environment was run in this folder's tests. The decision by one point
+  (the centre of a geom) was not compared with clipping the geom by the region of its body.
 - Replacing the library needs a restart of the Unity Editor: the MuJoCo plugin registry refuses a
   second registration of the same name from a different library image, and the operating system keeps
   the first image loaded.
 - The player library paths in `MjPluginLibraries` follow Unity's layout for native plugins and have not
   been tried in a built player.
+- Ropes: the library of this folder has been built and run on macOS arm64 only. The libraries in
+  `Assets/Plugins` were not rebuilt for them, so the Unity Editor and the player do not apply water to
+  a rope until they are. The drag of a rope is the ellipsoid model with MuJoCo's default coefficients;
+  it was not compared with a measured rope or a towed cable, and the rest volume and the cut that
+  neglects the radius were not compared with a mesh intersection. A rope that is not pinned and is in
+  contact with a geom, or that crosses a wave zone's edge, was not run.

@@ -16,3 +16,10 @@ mujoco_test(
   ENVIRONMENT
   "MUJOCO_PLUGIN_DIR=$<TARGET_FILE_DIR:hydrodynamics>"
 )
+
+mujoco_test(
+  hydrodynamics_surfaces_test
+  PROPERTIES
+  ENVIRONMENT
+  "MUJOCO_PLUGIN_DIR=$<TARGET_FILE_DIR:hydrodynamics>"
+)

@@ -8,10 +8,15 @@ load("//plugin:mujoco_plugin.bzl", "mujoco_plugin")
 cc_library(
     name = "hydrodynamics",
     srcs = [
+        "hydro_flex.c",
+        "hydro_surfaces.c",
         "hydro_world.c",
         "hydrodynamics.c",
     ],
     hdrs = [
+        "hydro_drag.h",
+        "hydro_flex.h",
+        "hydro_surfaces.h",
         "hydro_world.h",
         "hydrodynamics.h",
     ],

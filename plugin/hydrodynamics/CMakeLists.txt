@@ -20,6 +20,11 @@ set(MUJOCO_HYDRODYNAMICS_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR})
 set(MUJOCO_HYDRODYNAMICS_SRCS
     hydrodynamics.c
     hydrodynamics.h
+    hydro_drag.h
+    hydro_flex.c
+    hydro_flex.h
+    hydro_surfaces.c
+    hydro_surfaces.h
     hydro_world.c
     hydro_world.h
     register.c

@@ -85,6 +85,14 @@
 // Outside every wave zone (and in a zone that no wave names), and without the two attributes, the forces
 // are those of calm water, bit for bit.
 //
+// Water bodies (fork change 19). The attribute `surfaces` replaces the one flat surface by several bodies of
+// water, each a mean surface height and a region of terrain cells (hydro_surfaces.c has the model, and the
+// layout of the numbers). The centre of buoyancy p is in the body that holds (p_x, p_y): that body's mean
+// surface is `surface` for the submerged fraction and the waves. Where no body holds p there is no
+// buoyancy (the damping and the added mass are not water forces here: they stay as they are in every
+// state), and no wave. A world instance chooses the body of each geom in hydro_world.c. Without the
+// attribute the forces are those of one flat surface, bit for bit.
+//
 // World mode. An instance that no body names and that sets only the water attributes (and `density`
 // explicitly) is a world instance: it acts on every moving body of the model and computes each body's
 // buoyancy and drag from the body's own colliding geoms, with MuJoCo's ellipsoid fluid model and the
@@ -92,8 +100,8 @@
 // own is skipped by the world instance and keeps the per-body model above exactly.
 //
 // Memory and threads. An instance's parsed config lives in one block that init allocates and destroy
-// frees (its waves are a second block and a world instance's geometry cache a third, both owned by the
-// first; init's temporary lists of the wave numbers are freed before it returns). compute only reads
+// frees (its waves are a second block, its water bodies a third and a world instance's geometry cache
+// a fourth, all owned by the first; init's temporary lists of the wave numbers are freed before it returns). compute only reads
 // those blocks and the model, and writes only to the mjData it is given, so different mjData of one
 // model can be stepped from different threads; the same holds for passive_dvel. Neither allocates
 // (mj_applyFT and mjd_addBodyVelDeriv use the mjData stack).
@@ -103,6 +111,7 @@
 
 #include <mujoco/mujoco.h>
 #include "hydrodynamics.h"
+#include "hydro_surfaces.h"
 #include "hydro_world.h"
 
 #define HYDRO_PLUGIN_NAME "robosim.hydrodynamics"
@@ -114,12 +123,15 @@
 //   water (the same value on every instance that should see the same water; a world instance has only
 //   these, and must set density):
 //     density          kg/m^3  (one number, > 0, default 1000)
-//     surface          m       world height of the calm water surface (default 0)
+//     surface          m       world height of the calm water surface (default 0); not read when `surfaces` is set
 //     current          m/s     world-frame water velocity, 3 numbers (default 0 0 0)
 //     waves                    7 numbers per wave: zone a [m] k [rad/m] omega [rad/s] dx dy phase [rad]
 //                              (default none: calm water); see hydro_world.c, "Waves"
 //     wave_zones               per zone: fade [m] nPieces, per piece nCorners x1 y1 ... [m], nEdges, per
 //                              edge x1 y1 x2 y2 [m] (default none); see hydro_world.c, "Waves"
+//     surfaces                 water bodies: x0 y0 cell columns rows, then per body level nRuns and per run
+//                              row column count (default none: one flat surface at `surface`); see
+//                              hydro_surfaces.c
 //   body:
 //     volume           m^3     displaced volume of the fully submerged body (>= 0, default 0: no buoyancy)
 //     buoyancy_center  m       centre of buoyancy in the body frame, 3 numbers (default 0 0 0)
@@ -128,13 +140,14 @@
 //     quadratic_damping 6 numbers >= 0: surge sway heave [N s^2/m^2], roll pitch yaw [N m s^2/rad^2]
 //     added_mass       6 numbers >= 0: surge sway heave [kg], roll pitch yaw [kg m^2]
 static const char* const kAttributes[] = {
-  "density", "surface", "current", "waves", "wave_zones",
+  "density", "surface", "current", "waves", "wave_zones", "surfaces",
   "volume", "buoyancy_center", "height",
   "linear_damping", "quadratic_damping", "added_mass",
 };
 enum {
   kNumAttributes = sizeof(kAttributes) / sizeof(kAttributes[0]),
-  kNumWaterAttributes = 5,  // the first entries of kAttributes: density, surface, current, waves, wave_zones
+  // the first entries of kAttributes: density, surface, current, waves, wave_zones, surfaces
+  kNumWaterAttributes = 6,
 };
 
 // The parsed config of one plugin instance, and the bodies that use it. Allocated by init, stored in
@@ -150,6 +163,7 @@ typedef struct {
   mjtNum quadratic[6];
   mjtNum added_mass[6];
   HydroWaves* waves;  // the waves, NULL for calm water
+  HydroSurfaces* surfaces;  // the water bodies, NULL for one flat surface (fork change 19)
   HydroWorld* world;  // the geometry cache of a world instance, NULL for a per-body instance
   int nbody;
   int body[];  // ids of the bodies with m->body_plugin == instance (C99 flexible array member)
@@ -325,6 +339,19 @@ static int hydroReadWaves(const mjModel* m, int instance, HydroWaves** waves) {
   const int result = hydroWavesCreate(wave, nwave, zone, nzone, hydroInstanceName(m, instance), waves);
   mju_free(wave);
   mju_free(zone);
+  return result;
+}
+
+// Reads the attribute `surfaces` into *surfaces (NULL when it is not set: one flat surface). Returns 0 on
+// success; on failure it has written a warning that names the attribute and returns -1.
+static int hydroReadSurfaces(const mjModel* m, int instance, HydroSurfaces** surfaces) {
+  *surfaces = NULL;
+  int n;
+  mjtNum* number;
+  if (hydroReadList(m, instance, "surfaces", &n, &number) != 0) return -1;
+  if (n == 0) return 0;
+  const int result = hydroSurfacesCreate(number, n, hydroInstanceName(m, instance), surfaces);
+  mju_free(number);
   return result;
 }
 
@@ -521,9 +548,11 @@ static void hydroComDerivative(const mjtNum rot[9], const mjtNum r[3], const mjt
 // x + lever), *level the surface height at p, nu = nu_r ordered surge sway heave roll pitch yaw. Where a
 // wave zone reaches p, the wave surface there and the current plus the orbital velocity (orbital_accel:
 // the orbital acceleration at p); otherwise the calm surface and the current. Returns 1 in a wave zone
-// that moves the water at p, and 0 otherwise (orbital_accel is then not set).
+// that moves the water at p, and 0 otherwise (orbital_accel is then not set). With water bodies (fork
+// change 19) the surface is the mean surface of the body that holds p; *wet is 0 when no body does (then
+// *level is not a surface, and there are no waves at p), and 1 otherwise.
 static int hydroRelativeVelocity(const mjModel* m, const mjData* d, const HydroInstance* h, int body,
-                                 mjtNum lever[3], mjtNum* level, mjtNum orbital_accel[3], mjtNum nu[6]) {
+                                 mjtNum lever[3], mjtNum* level, int* wet, mjtNum orbital_accel[3], mjtNum nu[6]) {
   const mjtNum* pos = d->xpos + 3*body;
   const mjtNum* rot = d->xmat + 9*body;
 
@@ -532,12 +561,14 @@ static int hydroRelativeVelocity(const mjModel* m, const mjData* d, const HydroI
   mj_objectVelocity(m, d, mjOBJ_XBODY, body, velocity, /*flg_local=*/1);
 
   mju_mulMatVec3(lever, rot, h->center);
-  *level = h->surface;
+  const mjtNum point[3] = {pos[0] + lever[0], pos[1] + lever[1], pos[2] + lever[2]};
+  mjtNum mean = h->surface;
+  *wet = h->surfaces == NULL || hydroSurfaceAt(h->surfaces, point[0], point[1], &mean);
+  *level = mean;
   mjtNum water[3], orbital[3];
   int moving = 0;
-  if (h->waves) {
-    const mjtNum point[3] = {pos[0] + lever[0], pos[1] + lever[1], pos[2] + lever[2]};
-    moving = hydroWaveAt(h->waves, h->surface, d->time, point, level, NULL, orbital, orbital_accel);
+  if (h->waves && *wet) {
+    moving = hydroWaveAt(h->waves, mean, d->time, point, level, NULL, orbital, orbital_accel);
     if (moving) {
       for (int k = 0; k < 3; k++) water[k] = h->current[k] + orbital[k];
     }
@@ -558,7 +589,8 @@ static void hydroApplyToBody(const mjModel* m, mjData* d, const HydroInstance* h
   const mjtNum* rot = d->xmat + 9*body;
 
   mjtNum lever[3], level, orbital_accel[3], nu[6];
-  const int moving = hydroRelativeVelocity(m, d, h, body, lever, &level, orbital_accel, nu);
+  int wet;
+  const int moving = hydroRelativeVelocity(m, d, h, body, lever, &level, &wet, orbital_accel, nu);
   const mjtNum* v = nu;      // v_r
   const mjtNum* w = nu + 3;  // w_r
 
@@ -588,7 +620,7 @@ static void hydroApplyToBody(const mjModel* m, mjData* d, const HydroInstance* h
   // buoyancy, in the world frame: the force at the centre of buoyancy, and its torque about the body
   // frame origin, where the other forces act; in a wave with the Froude-Krylov force
   // rho V s a_w = -magnitude a_w, at the same point
-  if (h->volume > 0) {
+  if (h->volume > 0 && wet) {
     mjtNum s = hydroSubmergedFraction(pos[2] + lever[2], level, h->height);
     mjtNum magnitude = -h->density * h->volume * s;
     mjtNum buoyancy[3] = {
@@ -611,7 +643,8 @@ static void hydroApplyToBody(const mjModel* m, mjData* d, const HydroInstance* h
 // derivative" at the top of this file. Nothing when it is zero (no damping and no added mass).
 static void hydroBodyDerivative(const mjModel* m, mjData* d, const HydroInstance* h, int body) {
   mjtNum lever[3], level, orbital_accel[3], nu[6];
-  (void)hydroRelativeVelocity(m, d, h, body, lever, &level, orbital_accel, nu);
+  int wet;
+  (void)hydroRelativeVelocity(m, d, h, body, lever, &level, &wet, orbital_accel, nu);
 
   mjtNum K[36];
   if (!hydroVelocityDerivative(h, nu, K)) return;
@@ -667,15 +700,22 @@ static int hydroInit(const mjModel* m, mjData* d, int instance) {
     return -1;
   }
   h->waves = NULL;
+  h->surfaces = NULL;
   h->world = NULL;
   if (hydroReadConfig(m, instance, h) != 0 || hydroReadWaves(m, instance, &h->waves) != 0) {
     mju_free(h);
     return -1;
   }
+  if (hydroReadSurfaces(m, instance, &h->surfaces) != 0) {  // hydroSurfacesCreate has written the warning
+    hydroWavesDestroy(h->waves);
+    mju_free(h);
+    return -1;
+  }
   if (world_mode) {
     h->world = hydroWorldCreate(m, instance, hydroInstanceName(m, instance), h->density, h->surface, h->current,
-                                h->waves);
+                                h->waves, h->surfaces);
     if (!h->world) {  // hydroWorldCreate has written the warning
+      hydroSurfacesDestroy(h->surfaces);
       hydroWavesDestroy(h->waves);
       mju_free(h);
       return -1;
@@ -695,6 +735,7 @@ static int hydroInit(const mjModel* m, mjData* d, int instance) {
 static void hydroDestroy(mjData* d, int instance) {
   HydroInstance* h = (HydroInstance*)d->plugin_data[instance];
   hydroWorldDestroy(h->world);
+  hydroSurfacesDestroy(h->surfaces);
   hydroWavesDestroy(h->waves);
   mju_free(h);
   d->plugin_data[instance] = 0;

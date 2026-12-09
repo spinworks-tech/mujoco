@@ -14,6 +14,7 @@
 #define MUJOCO_PLUGIN_HYDRODYNAMICS_HYDRO_WORLD_H_
 
 #include <mujoco/mujoco.h>
+#include "hydro_surfaces.h"
 
 // Waves of "robosim.hydrodynamics": linear (Airy) waves inside wave zones, from the config attributes
 // `waves` and `wave_zones`. See hydro_world.c ("Waves") for the model and the layout of the numbers.
@@ -47,12 +48,15 @@ typedef struct HydroWorld HydroWorld;
 
 // Builds the world model for the plugin instance `instance` (named `instance_name` in messages): the
 // water density [kg/m^3], the height of the mean surface [m], the world-frame velocity of the water
-// [m/s] and the waves (NULL for calm water; not copied, so they must outlive the world model). Reads the
-// geometry of the geoms it acts on from `m`, so it must be called after the model is compiled. Returns
+// [m/s], the waves (NULL for calm water) and the water bodies (fork change 19; NULL for one flat surface
+// at the height `surface` under the whole world; with bodies `surface` is not read and the water is only
+// where a body is). The waves and the bodies are not copied, so they must outlive the world model. Reads
+// the geometry of the geoms it acts on from `m`, so it must be called after the model is compiled. Returns
 // NULL after a warning that names the instance and the reason, for example a geom type that has no
 // volume model. The result is freed with hydroWorldDestroy.
 HydroWorld* hydroWorldCreate(const mjModel* m, int instance, const char* instance_name,
-                             mjtNum density, mjtNum surface, const mjtNum current[3], const HydroWaves* waves);
+                             mjtNum density, mjtNum surface, const mjtNum current[3], const HydroWaves* waves,
+                             const HydroSurfaces* surfaces);
 
 // Adds the water forces of the current state to d->qfrc_passive. Reads only `world` and the model, and
 // writes only `d`.

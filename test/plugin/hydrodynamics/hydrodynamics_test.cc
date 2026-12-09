@@ -15,6 +15,16 @@
 // own instance and for the world instance. These tests guard the plugin's implicit water drag across
 // MuJoCo updates: they fail when the plugin stops adding its derivative, or when the derivative no
 // longer matches the forces of compute.
+//
+// Water bodies (fork change 19): with the attribute `surfaces` the same derivative matches the finite difference
+// where two bodies of water at different levels hold the geoms, and for a rope. The tests of the bodies of water
+// themselves are in hydrodynamics_surfaces_test.cc.
+//
+// Ropes (fork change 17): the world instance acts on a flexcomp dim="1", which has no geoms. Its
+// derivative is checked the same way, hanging from a body that moves and turns; its buoyancy on a rope
+// that crosses the surface equals rho g pi r^2 times the submerged length; its drag across the flow is
+// the drag of the inscribed ellipsoid of MuJoCo's model. These tests fail when the plugin stops acting
+// on the rope's vertex bodies, which is what the plugin did before the change.
 
 #include <cmath>
 #include <string>
@@ -65,6 +75,16 @@ static const char* const kWaves =
                 value="1 1 4 -20 -20 20 -20 20 20 -20 20
                        4 -20 -20 20 -20 20 -20 20 20 20 20 -20 20 -20 20 -20 -20"/>)";
 
+// two bodies of water over the grid of 6 x 4 cells of 1 m (x from -1 to 5, y from -2 to 2): one at 0.08 m over
+// the columns 0 to 3 (x from -1 to 3), the other at 0.12 m over the columns 4 and 5 (x from 3 to 5). The bodies
+// of kWorldFreeBodies stand at x = 0, 1, 2 and 3 m: the first three are in the first body of water, and the
+// compound body, which stands on the edge, has its ellipsoid (x = 2.94) in the first and its box (x = 3.05) in
+// the second.
+static const char* const kWaterBodies =
+    R"(<config key="surfaces" value="-1 -2 1 6 4
+                                     0.08 4  0 0 4  1 0 4  2 0 4  3 0 4
+                                     0.12 4  0 4 2  1 4 2  2 4 2  3 4 2"/>)";
+
 // a body's own instance: damping, added mass, buoyancy, a current and waves; the body frame, the
 // inertial frame and the geom frame all differ
 static string OwnInstanceModel(const string& bodies) {
@@ -103,6 +123,25 @@ static string WorldModel(const string& bodies) {
         <config key="surface" value="0.1"/>
         <config key="current" value="0.2 0.1 -0.03"/>
         )" + string(kWaves) + R"(
+      </instance>
+    </plugin>
+  </extension>
+  <worldbody>)" + bodies + R"(
+  </worldbody>
+</mujoco>
+)";
+}
+
+// the world instance with two bodies of water instead of the one flat surface, and the same current and waves
+static string WorldModelWithWaterBodies(const string& bodies) {
+  return R"(
+<mujoco>
+  <extension>
+    <plugin plugin="robosim.hydrodynamics">
+      <instance name="water">
+        <config key="density" value="1000"/>
+        <config key="current" value="0.2 0.1 -0.03"/>
+        )" + string(kWaves) + string(kWaterBodies) + R"(
       </instance>
     </plugin>
   </extension>
@@ -266,9 +305,137 @@ TEST_F(HydrodynamicsDerivativeTest, WorldInstanceOnPartlySubmergedShapes) {
   ExpectDerivativeMatchesFiniteDifference(WorldModel(kWorldFreeBodies), &surface);
 }
 
+// every geom crosses the surface of its own body of water; the compound body has a geom in each of the two
+TEST_F(HydrodynamicsDerivativeTest, WorldInstanceWithWaterBodiesOnPartlySubmergedShapes) {
+  const mjtNum surface = 0.1;  // a level that every geom crosses, whatever its body of water
+  ExpectDerivativeMatchesFiniteDifference(WorldModelWithWaterBodies(kWorldFreeBodies), &surface);
+}
+
 TEST_F(HydrodynamicsDerivativeTest, WorldInstanceOnHingedChain) {
   const mjtNum surface = 0.1;
   ExpectDerivativeMatchesFiniteDifference(WorldModel(kWorldChain), &surface);
+}
+
+// a rope of 1 m (11 vertices, 10 edges of 0.1 m, radius 1 cm) that hangs from a free body whose first
+// vertex is pinned to it, mostly under the water surface at 0.1 m; the edges keep its length
+static const char* const kHangingRope = R"(
+    <body name="hook" pos="0 0 0.3" euler="10 20 30">
+      <freejoint/>
+      <geom type="sphere" size="0.05" density="500"/>
+      <flexcomp name="rope" type="grid" dim="1" count="11 1 1" spacing="0.1 1 1" pos="0 0 -0.5"
+                euler="0 90 0" radius="0.01" mass="0.3">
+        <edge equality="true"/>
+        <pin id="0"/>
+        <contact selfcollide="none"/>
+      </flexcomp>
+    </body>)";
+
+// the world instance with calm water at 0.1 m and the options of the model; no current, no waves
+static string CalmModel(const string& options, const string& bodies) {
+  return R"(
+<mujoco>
+  )" + options + R"(
+  <extension>
+    <plugin plugin="robosim.hydrodynamics">
+      <instance name="water">
+        <config key="density" value="1000"/>
+        <config key="surface" value="0.1"/>
+      </instance>
+    </plugin>
+  </extension>
+  <worldbody>)" + bodies + R"(
+  </worldbody>
+</mujoco>
+)";
+}
+
+// a free rope of 1 m (radius 1 cm), the tilted line that crosses the surface at its middle
+static const char* const kFreeRope = R"(
+    <flexcomp name="rope" type="grid" dim="1" count="11 1 1" spacing="0.1 1 1" pos="0 0 0.1"
+              euler="0 40 0" radius="0.01" mass="0.3">
+      <contact selfcollide="none"/>
+    </flexcomp>)";
+
+// the sum of the forces on the free vertices along z, from the slide joints along z
+static mjtNum SumVerticalForce(const mjModel* m, const mjData* d) {
+  mjtNum sum = 0;
+  for (int j = 0; j < m->njnt; j++) {
+    if (m->jnt_type[j] == mjJNT_SLIDE && mju_abs(m->jnt_axis[3 * j + 2]) > 0.5) {
+      sum += m->jnt_axis[3 * j + 2] * d->qfrc_passive[m->jnt_dofadr[j]];
+    }
+  }
+  return sum;
+}
+
+// the plugin's derivative on a rope pinned to a moving, turning body, with waves
+TEST_F(HydrodynamicsDerivativeTest, WorldInstanceOnRopeHangingFromMovingBody) {
+  ExpectDerivativeMatchesFiniteDifference(WorldModel(kHangingRope), nullptr);
+}
+
+// the rope of kHangingRope in the body of water at 0.08 m: the derivative is still the finite difference
+TEST_F(HydrodynamicsDerivativeTest, WorldInstanceWithWaterBodiesOnRopeHangingFromMovingBody) {
+  ExpectDerivativeMatchesFiniteDifference(WorldModelWithWaterBodies(kHangingRope), nullptr);
+}
+
+// buoyancy on a rope that crosses the surface: the force is the weight of the displaced water, and the
+// displaced volume is the cross-section times the length of the rope under the surface
+TEST_F(HydrodynamicsDerivativeTest, RopeBuoyancyIsTheWeightOfTheDisplacedWater) {
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(CalmModel("", kFreeRope).c_str(), error, sizeof(error));
+  ASSERT_THAT(model, NotNull()) << error;
+  const mjModel* m = model.get();
+  MjDataPtr data = MakeData(model);
+  mjData* d = data.get();
+  mj_forward(m, d);
+
+  // the length of the rope under the surface, edge by edge (each edge is a straight line)
+  const mjtNum surface = 0.1, radius = 0.01;
+  mjtNum submerged = 0;
+  ASSERT_EQ(m->nflex, 1);
+  for (int e = 0; e < m->flex_edgenum[0]; e++) {
+    const mjtNum* a = d->flexvert_xpos + 3 * m->flex_edge[2 * (m->flex_edgeadr[0] + e)];
+    const mjtNum* b = d->flexvert_xpos + 3 * m->flex_edge[2 * (m->flex_edgeadr[0] + e) + 1];
+    const mjtNum below_a = surface - a[2], below_b = surface - b[2];
+    const mjtNum length = mju_dist3(a, b);
+    if (below_a >= 0 && below_b >= 0) {
+      submerged += length;
+    } else if (below_a > 0 || below_b > 0) {
+      submerged += length * mju_max(below_a, below_b) / mju_abs(below_a - below_b);
+    }
+  }
+  EXPECT_GT(submerged, 0.2);
+  EXPECT_LT(submerged, 0.8);
+
+  const mjtNum expected = 1000 * 9.81 * mjPI * radius * radius * submerged;
+  EXPECT_NEAR(SumVerticalForce(m, d), expected, 1e-9 * expected);
+}
+
+// drag across the flow: a rope that moves at 1 m/s through still water, without gravity, is slowed by
+// 0.5 rho Cd u^2 times the area of the inscribed ellipsoid of every element. MuJoCo's blunt coefficient
+// 0.5 is a drag coefficient Cd of 1, and the area is pi/4 of the cylinder's (2 r L)
+TEST_F(HydrodynamicsDerivativeTest, RopeDragAcrossTheFlowIsTheEllipsoidModelsDrag) {
+  const string rope = R"(
+    <flexcomp name="rope" type="grid" dim="1" count="11 1 1" spacing="0.1 1 1" pos="0 0 -1"
+              radius="0.01" mass="0.3">
+      <contact selfcollide="none"/>
+    </flexcomp>)";
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(CalmModel(R"(<option gravity="0 0 0"/>)", rope).c_str(), error,
+                                         sizeof(error));
+  ASSERT_THAT(model, NotNull()) << error;
+  const mjModel* m = model.get();
+  MjDataPtr data = MakeData(model);
+  mjData* d = data.get();
+  for (int j = 0; j < m->njnt; j++) {
+    if (m->jnt_type[j] == mjJNT_SLIDE && mju_abs(m->jnt_axis[3 * j + 2]) > 0.5) {
+      d->qvel[m->jnt_dofadr[j]] = m->jnt_axis[3 * j + 2];
+    }
+  }
+  mj_forward(m, d);
+
+  const mjtNum radius = 0.01, length = 1.0;
+  const mjtNum expected = -0.5 * 1000 * 1.0 * 1.0 * (mjPI / 4) * (2 * radius * length);
+  EXPECT_NEAR(SumVerticalForce(m, d), expected, 1e-9 * mju_abs(expected));
 }
 
 }  // namespace
