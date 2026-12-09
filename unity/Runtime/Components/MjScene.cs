@@ -451,7 +451,9 @@ public class MjScene : MonoBehaviour {
             (component is MjBaseJoint) ||
             (component is MjGeom) ||
             (component is MjSite) ||
-            (component is MjPluginInstance)),
+            (component is MjPluginInstance) ||
+            // RoboWork: the <flexcomp> of a body (fork change 18).
+            (component is MjFlexcomp)),
         worldMjcf);
 
     // The plugin instances of the bodies' <plugin> elements, in the extension section that names

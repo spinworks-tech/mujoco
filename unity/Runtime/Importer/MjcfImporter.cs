@@ -310,6 +310,11 @@ public partial class MjcfImporter {
         ParsePluginChild(child, parentObject);
         break;
       }
+      // RoboWork: the <flexcomp> of a body, a rope for one (fork change 18).
+      case "flexcomp": {
+        ParseFlexcompChild(child, parentObject);
+        break;
+      }
 
       default: {
         Debug.Log($"The importer does not yet support tags <{child.Name}>.");
