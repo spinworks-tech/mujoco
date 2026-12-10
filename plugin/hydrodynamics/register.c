@@ -34,4 +34,10 @@ int __stdcall DllMain(void* instance, unsigned long reason, void* reserved) {
 // Registers the plugin when the library is loaded, e.g. by mj_loadPluginLibrary.
 mjPLUGIN_LIB_INIT(hydrodynamics) { hydroRegisterPlugin(); }
 
+#ifdef __EMSCRIPTEN__
+// Explicit idempotent registration entry point for static WebGL builds where
+// dlopen / mj_loadPluginLibrary is unavailable.
+void robosim_register_hydrodynamics_plugin(void) { hydroRegisterPlugin(); }
+#endif
+
 #endif

@@ -30,7 +30,11 @@ set(MUJOCO_HYDRODYNAMICS_SRCS
     register.c
 )
 
-add_library(hydrodynamics SHARED)
+if(EMSCRIPTEN)
+  add_library(hydrodynamics STATIC)
+else()
+  add_library(hydrodynamics SHARED)
+endif()
 set_target_properties(
   hydrodynamics
   PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/mujoco_plugin"

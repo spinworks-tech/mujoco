@@ -13,6 +13,9 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+#if UNITY_WEBGL && !UNITY_EDITOR
+using System.Runtime.InteropServices;
+#endif
 using UnityEngine;
 
 namespace Mujoco {
@@ -36,12 +39,17 @@ public static class MjPluginLibraries {
   private static readonly object _lock = new object();
   private static bool _loaded = false;
 
+#if UNITY_WEBGL && !UNITY_EDITOR
+  [DllImport("__Internal", CallingConvention = CallingConvention.Cdecl)]
+  private static extern void robosim_register_hydrodynamics_plugin();
+#else
   // The library files, relative to the folders below. A library that is not found is skipped: a
   // model without plugins compiles without it, and a model that needs it fails with MuJoCo's own
   // error about the missing plugin.
   private const string _hydrodynamicsMac = "librobosim_hydrodynamics.dylib";
   private const string _hydrodynamicsLinux = "librobosim_hydrodynamics.so";
   private const string _hydrodynamicsWindows = "robosim_hydrodynamics.dll";
+#endif
 
   // Loads the plugin libraries once. Safe to call from every model load. It loads on the main
   // thread (it reads Application.dataPath); if called from another thread before that, it does
@@ -51,6 +59,11 @@ public static class MjPluginLibraries {
       if (_loaded) {
         return;
       }
+#if UNITY_WEBGL && !UNITY_EDITOR
+      robosim_register_hydrodynamics_plugin();
+      _loaded = true;
+      return;
+#else
       List<string> candidates;
       try {
         candidates = CandidatePaths();
@@ -66,9 +79,11 @@ public static class MjPluginLibraries {
         }
       }
       _loaded = true;
+#endif
     }
   }
 
+#if !(UNITY_WEBGL && !UNITY_EDITOR)
   private static List<string> CandidatePaths() {
     var data = Application.dataPath;
     var paths = new List<string>();
@@ -95,5 +110,6 @@ public static class MjPluginLibraries {
     }
     return paths;
   }
+#endif
 }
 }
