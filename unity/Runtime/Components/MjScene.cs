@@ -87,6 +87,10 @@ public class MjScene : MonoBehaviour {
   // joint and sensor values, mocap targets).
   private List<MjComponent> _transformComponents;
   private List<MjComponent> _stateComponents;
+  // Per transform component its compiled kinematic tree (-1 when it has none) and per tree whether it was
+  // awake at any step since the previous transform sync. Rebuilt whenever the scene compiles.
+  private int[] _transformTreeIds;
+  private bool[] _treesWokeSinceSync;
 
   // When StepScene writes Unity transforms.
   public enum TransformSync {
@@ -231,18 +235,115 @@ public class MjScene : MonoBehaviour {
     foreach (var component in components) {
       component.BindToRuntime(Model, Data);
     }
+    BuildTransformTracking();
+  }
+
+  // Resolves once per compiled transform component the tree of its body: a body's own tree, a geom's
+  // body's tree or a site's body's tree; -1 for a component with no dynamic tree (static or world-attached).
+  private unsafe void BuildTransformTracking() {
+    int count = _transformComponents != null ? _transformComponents.Count : 0;
+    _transformTreeIds = new int[count];
+    for (int i = 0; i < count; i++) {
+      MjComponent component = _transformComponents[i];
+      int bodyId = -1;
+      if (component is MjBaseBody baseBody) {
+        bodyId = baseBody.MujocoId;
+      } else if (component is MjGeom geom) {
+        int geomId = geom.MujocoId;
+        if (geomId >= 0 && geomId < (int)Model->ngeom) {
+          bodyId = Model->geom_bodyid[geomId];
+        }
+      } else if (component is MjSite site) {
+        int siteId = site.MujocoId;
+        if (siteId >= 0 && siteId < (int)Model->nsite) {
+          bodyId = Model->site_bodyid[siteId];
+        }
+      }
+      _transformTreeIds[i] =
+          bodyId >= 0 && bodyId < (int)Model->nbody ? Model->body_treeid[bodyId] : -1;
+    }
+    _treesWokeSinceSync = new bool[(int)Model->ntree];
+    SeedAwakeTrees();
+  }
+
+  // Seeds the next sync interval's flags from the trees' current awake state, so a tree awake at a
+  // sync is written again after the first step it sleeps and a tree asleep stays skipped.
+  private unsafe void SeedAwakeTrees() {
+    if (_treesWokeSinceSync == null || Model == null || Data == null ||
+        (Model->opt.enableflags & (int)MujocoLib.mjtEnableBit.mjENBL_SLEEP) == 0) {
+      return;
+    }
+    int trees = _treesWokeSinceSync.Length;
+    if (trees > (int)Model->ntree) {
+      trees = (int)Model->ntree;
+    }
+    for (int t = 0; t < trees; t++) {
+      _treesWokeSinceSync[t] = Data->tree_asleep[t] < 0;
+    }
+  }
+
+  // Marks every tree awake on this step, keeping the mark until the next sync even if the tree
+  // falls asleep again before that sync.
+  private unsafe void MarkAwakeTrees() {
+    if (_treesWokeSinceSync == null || Model == null || Data == null ||
+        (Model->opt.enableflags & (int)MujocoLib.mjtEnableBit.mjENBL_SLEEP) == 0) {
+      return;
+    }
+    int trees = _treesWokeSinceSync.Length;
+    if (trees > (int)Model->ntree) {
+      trees = (int)Model->ntree;
+    }
+    for (int t = 0; t < trees; t++) {
+      if (Data->tree_asleep[t] < 0) {
+        _treesWokeSinceSync[t] = true;
+      }
+    }
   }
 
   public unsafe void SyncUnityToMjState() {
     SyncComponents(_syncedComponents);
+    SeedAwakeTrees();
   }
 
   // Writes the simulated pose of every moving body, geom and site to its Unity transform, parents
   // before children. With TransformSyncMode OnRequest, call it once after the frame's steps.
+  // When sleeping is enabled, a component whose tree is asleep now and slept at every step since
+  // the previous sync is skipped; a tree that woke since then is written once.
   public unsafe void SyncUnityTransforms() {
     Profiler.BeginSample("MjScene.SyncUnityTransforms");
-    SyncComponents(_transformComponents);
+    if (CanSelectivelySync()) {
+      SyncComponentsSelectively();
+      SeedAwakeTrees();
+    } else {
+      SyncComponents(_transformComponents);
+      SeedAwakeTrees();
+    }
     Profiler.EndSample();
+  }
+
+  private unsafe bool CanSelectivelySync() {
+    return Model != null && Data != null && _transformComponents != null &&
+           _transformTreeIds != null && _treesWokeSinceSync != null &&
+           _transformTreeIds.Length == _transformComponents.Count &&
+           _treesWokeSinceSync.Length == (int)Model->ntree;
+  }
+
+  private unsafe void SyncComponentsSelectively() {
+    bool sleepEnabled =
+        (Model->opt.enableflags & (int)MujocoLib.mjtEnableBit.mjENBL_SLEEP) != 0;
+    int count = _transformComponents.Count;
+    for (int i = 0; i < count; i++) {
+      MjComponent component = _transformComponents[i];
+      if (component == null || component.isActiveAndEnabled == false) {
+        continue;
+      }
+      int tree = _transformTreeIds[i];
+      if (sleepEnabled && tree >= 0 && tree < _treesWokeSinceSync.Length &&
+          _treesWokeSinceSync[tree] == false && Data->tree_asleep[tree] >= 0) {
+        continue;
+      }
+      component.OnSyncState(Data);
+    }
   }
 
   private unsafe void SyncComponents(List<MjComponent> components) {
@@ -371,6 +472,8 @@ public class MjScene : MonoBehaviour {
       MujocoLib.mj_deleteData(Data);
       Data = null;
     }
+    _transformTreeIds = null;
+    _treesWokeSinceSync = null;
     _stepArgs = null;
   }
 
@@ -391,6 +494,9 @@ public class MjScene : MonoBehaviour {
     }
     Profiler.EndSample(); // MjStep.mj_step
     CheckForPhysicsException();
+    if ((Model->opt.enableflags & (int)MujocoLib.mjtEnableBit.mjENBL_SLEEP) != 0) {
+      MarkAwakeTrees();
+    }
 
     Profiler.BeginSample("MjStep.OnSyncState");
     switch (TransformSyncMode) {
