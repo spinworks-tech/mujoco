@@ -75,6 +75,7 @@ public struct MjcfOptionFlag {
   public EnableDisableFlag Energy;
   public EnableDisableFlag FwdInv;
   public EnableDisableFlag MultiCCD;
+  public EnableDisableFlag Sleep;
   public static MjcfOptionFlag Default = new MjcfOptionFlag() {
     Constraint = EnableDisableFlag.enable,
     Equality = EnableDisableFlag.enable,
@@ -92,7 +93,8 @@ public struct MjcfOptionFlag {
     Override = EnableDisableFlag.disable,
     Energy = EnableDisableFlag.disable,
     FwdInv = EnableDisableFlag.disable,
-    MultiCCD = EnableDisableFlag.enable
+    MultiCCD = EnableDisableFlag.enable,
+    Sleep = EnableDisableFlag.disable
   };
 
   public void FromMjcf(XmlElement mjcf) {
@@ -116,6 +118,7 @@ public struct MjcfOptionFlag {
     Energy = mjcf.GetEnumAttribute<EnableDisableFlag>("energy", localDefault.Energy);
     FwdInv = mjcf.GetEnumAttribute<EnableDisableFlag>("fwdinv", localDefault.FwdInv);
     MultiCCD = mjcf.GetEnumAttribute<EnableDisableFlag>("multiccd", localDefault.MultiCCD);
+    Sleep = mjcf.GetEnumAttribute<EnableDisableFlag>("sleep", localDefault.Sleep);
   }
 
   public void ToMjcf(XmlElement mjcf) {
@@ -136,6 +139,7 @@ public struct MjcfOptionFlag {
     mjcf.SetAttribute("energy", Energy.ToString());
     mjcf.SetAttribute("fwdinv", FwdInv.ToString());
     mjcf.SetAttribute("multiccd", MultiCCD.ToString());
+    mjcf.SetAttribute("sleep", Sleep.ToString());
   }
 }
 
@@ -196,6 +200,8 @@ public struct MjOptionStruct {
   public int CcdIterations;
   [Tooltip("Threshold used for early termination of the MPR algorithm.")]
   public float CcdTolerance;
+  [Tooltip("Velocity tolerance below which sleeping is allowed.")]
+  public float SleepTolerance;
 
   public MjcfOptionFlag Flag;
 
@@ -219,6 +225,7 @@ public struct MjOptionStruct {
     NoSlipTolerance = 1e-6f,
     CcdIterations = 50,
     CcdTolerance = 1e-6f,
+    SleepTolerance = 1e-3f,
     Flag = MjcfOptionFlag.Default
   };
 
@@ -263,6 +270,7 @@ public struct MjOptionStruct {
     NoSlipTolerance = mjcf.GetFloatAttribute("noslip_tolerance", localDefault.NoSlipTolerance);
     CcdIterations = (int)mjcf.GetFloatAttribute("ccd_iterations", localDefault.CcdIterations);
     CcdTolerance = mjcf.GetFloatAttribute("ccd_tolerance", localDefault.CcdTolerance);
+    SleepTolerance = mjcf.GetFloatAttribute("sleep_tolerance", localDefault.SleepTolerance);
 
     var flagElements = mjcf.GetElementsByTagName("flag");
     if (flagElements.Count == 1) {
@@ -294,6 +302,7 @@ public struct MjOptionStruct {
     mjcf.SetAttribute("noslip_tolerance", MjEngineTool.MakeLocaleInvariant($"{NoSlipTolerance}"));
     mjcf.SetAttribute("ccd_iterations", MjEngineTool.MakeLocaleInvariant($"{CcdIterations}"));
     mjcf.SetAttribute("ccd_tolerance", MjEngineTool.MakeLocaleInvariant($"{CcdTolerance}"));
+    mjcf.SetAttribute("sleep_tolerance", MjEngineTool.MakeLocaleInvariant($"{SleepTolerance}"));
 
     var flags = (XmlElement)mjcf.AppendChild(
         mjcf.OwnerDocument.CreateElement("flag"));
