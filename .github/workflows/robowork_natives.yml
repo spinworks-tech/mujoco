@@ -41,7 +41,7 @@ jobs:
 
   macos:
     needs: version
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 90
     env:
       V: ${{ needs.version.outputs.version }}
