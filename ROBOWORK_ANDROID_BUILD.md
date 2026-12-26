@@ -1,21 +1,20 @@
 # MuJoCo for Android ARM64 (RoboWork)
 
 RoboWork's `RoboSim/Assets/RoboWork/Plugins/Android/arm64-v8a/libmujoco.so` is a Release
-build of official MuJoCo 4.0.1, tag commit `4ed093a9f06b170bd1564942fa37e1bb907d93e3`.
-The source is unmodified. It matches the `org.mujoco` 4.0.1 Unity bindings
+build of official MuJoCo 4.2.0, tag commit `de0e1b204e988a2a014e24dcf17883f272fc119c`.
+The source is unmodified. It matches the `org.mujoco` 4.2.0 Unity bindings
 (`unity/` in this repository), which import `mujoco`.
 
 - Minimum Android API: **28 / Android 9**. Upstream uses `aligned_alloc`, which
   Android introduced at API 28. PlayerSettings uses the same minimum.
 - ABI: `arm64-v8a`. Unity imports the library for Android ARM64 only.
-- Toolchain: Unity's Android NDK r27c / 27.2.12479018, Clang 18.0.3 (in 2026-11 the installed copy is Unity 6000.3.21f1's; the project's
-  6000.6.8f1 has no Android module installed, and both ship the same NDK).
+- Toolchain: Unity 6000.3.21f1's Android NDK r27c / 27.2.12479018, Clang 18.0.3.
 - Release options: `-O3`, `NDEBUG`, thin LTO; debug and unnecessary symbols stripped.
-- ELF load segments have 16 KB alignment. Unity reports `Is16KbAligned: true`.
+- ELF load segments have 16 KB alignment.
 - C++ runtime and MuJoCo dependencies are linked statically. Dynamic dependencies
   are Android's `libc.so`, `libm.so`, and `libdl.so`.
-- Size: 5,896,512 bytes.
-- SHA-256: `6905950fc36acb7777115283bd991906cc8df02f368fd76b84efc2414e2c6423`.
+- Size: 6,304,672 bytes.
+- SHA-256: `b9e25302f5a3a6493de14c7b5e26edf4cfd7b811ee4d34bd0a4452b94d826873`.
 
 ## Rebuild on Windows
 
@@ -24,8 +23,10 @@ installed Android NDK directory. Keep every `-D` argument quoted.
 
 ```powershell
 $mujocoNdk = 'C:/Program Files/Unity/Hub/Editor/6000.3.21f1/Editor/Data/PlaybackEngines/AndroidPlayer/NDK'
-git clone --depth 1 --branch 4.0.1 https://github.com/google-deepmind/mujoco.git tmp/mujoco-4.0.1-android-source
-cmake -S tmp/mujoco-4.0.1-android-source -B tmp/mujoco-4.0.1-android-arm64-build -G Ninja `
+$tmp = "$PWD/.opencode/tmp"
+git clone --depth 1 --branch 4.2.0 https://github.com/google-deepmind/mujoco.git "$tmp/androidsrc"
+cmake -S "$tmp/androidsrc" -B "$tmp/a42" -G Ninja `
+  "-DCMAKE_INSTALL_LIBDIR=$tmp/a42/install/lib" `
   "-DCMAKE_TOOLCHAIN_FILE=$mujocoNdk/build/cmake/android.toolchain.cmake" `
   '-DCMAKE_CXX_FLAGS=--driver-mode=g++' `
   '-DANDROID_ABI=arm64-v8a' '-DANDROID_PLATFORM=android-28' `
@@ -34,10 +35,9 @@ cmake -S tmp/mujoco-4.0.1-android-source -B tmp/mujoco-4.0.1-android-arm64-build
   '-DMUJOCO_BUILD_SIMULATE=OFF' '-DMUJOCO_BUILD_EXAMPLES=OFF' `
   '-DMUJOCO_BUILD_TESTS=OFF' '-DMUJOCO_TEST_PYTHON_UTIL=OFF' `
   '-DMUJOCO_ENABLE_AVX=OFF' '-DMUJOCO_ENABLE_AVX_INTRINSICS=OFF'
-cmake --build tmp/mujoco-4.0.1-android-arm64-build --target mujoco --parallel 8
+cmake --build "$tmp/a42" --target mujoco --parallel 8
 & "$mujocoNdk/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-strip.exe" `
-  --strip-unneeded -o tmp/libmujoco-4.0.1-android-arm64.so `
-  tmp/mujoco-4.0.1-android-arm64-build/lib/libmujoco.so
+  "$tmp/a42/install/lib/libmujoco.so"
 ```
 
 Explicit C++ driver mode is necessary because this Windows CMake/NDK combination
@@ -46,6 +46,12 @@ compiler detection omits libc++ and the library link fails.
 
 Verify the output before replacing the asset. Import and configure it through
 Unity; let Unity generate metadata. Do not patch the MuJoCo source for this build.
+
+## Verification on 2026-12-26
+
+4.2.0 requires an absolute install library directory for pkg-config generation on Windows.
+The stripped ARM64 library exports the Unity binding imports. `llvm-readelf` confirmed
+16 KB load alignment and the system libraries above. No device run.
 
 ## Verification on 2026-11-23
 
