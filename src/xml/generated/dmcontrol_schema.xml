@@ -80,6 +80,8 @@
         <attribute name="sdf_iterations" type="int" default="10" conflict_allowed="true" conflict_behavior="max"/>
         <attribute name="sdf_initpoints" type="int" default="40" conflict_allowed="true" conflict_behavior="max"/>
         <attribute name="actuatorgroupdisable" type="array" array_type="int"/>
+        <attribute name="fricmix" type="keyword" valid_values="max geometric min" default="max"/>
+        <attribute name="solmix" type="keyword" valid_values="average series" default="average"/>
       </attributes>
       <children>
         <element name="flag">
@@ -112,6 +114,7 @@
             <attribute name="diagexact" type="keyword" valid_values="disable enable" default="disable"/>
             <attribute name="ipc" type="keyword" valid_values="disable enable" default="disable"/>
             <attribute name="speculative" type="keyword" valid_values="disable enable" default="disable"/>
+            <attribute name="primalnoslip" type="keyword" valid_values="disable enable" default="disable"/>
           </attributes>
         </element>
       </children>
@@ -348,7 +351,7 @@
                 <attribute name="mass" type="float"/>
                 <attribute name="density" type="float" default="1000"/>
                 <attribute name="shellinertia" type="keyword" valid_values="false true"/>
-                <attribute name="solmix" type="float" default="1"/>
+                <attribute name="solmix" type="float"/>
                 <attribute name="solref" type="array" array_type="float" array_size="2" default="0.02 1"/>
                 <attribute name="solimp" type="array" array_type="float" array_size="5" default="0.9 0.95 0.001 0.5 2"/>
                 <attribute name="margin" type="float"/>
@@ -392,7 +395,7 @@
             </element>
             <element name="camera">
               <attributes>
-                <attribute name="projection" type="keyword" valid_values="perspective orthographic"/>
+                <attribute name="projection" type="keyword" valid_values="perspective orthographic fisheye"/>
                 <attribute name="fovy" type="float" default="45"/>
                 <attribute name="ipd" type="float" default="0.068"/>
                 <attribute name="resolution" type="array" array_type="int" array_size="2" default="1 1"/>
@@ -409,6 +412,7 @@
                 <attribute name="principal" type="array" array_type="float" array_size="2"/>
                 <attribute name="principalpixel" type="array" array_type="float" array_size="2"/>
                 <attribute name="sensorsize" type="array" array_type="float" array_size="2"/>
+                <attribute name="distortion" type="array" array_type="float" array_size="8"/>
                 <attribute name="user" type="array" array_type="float"/>
               </attributes>
             </element>
@@ -432,6 +436,55 @@
                 <attribute name="specular" type="array" array_type="float" array_size="3" default="0.3 0.3 0.3"/>
                 <attribute name="mode" type="keyword" valid_values="fixed track trackcom targetbody targetbodycom" default="fixed"/>
               </attributes>
+            </element>
+            <element name="flex" namespace="deformable">
+              <attributes>
+                <attribute name="group" type="int"/>
+                <attribute name="radius" type="float" default="0.005"/>
+                <attribute name="material" type="reference" reference_namespace="material"/>
+                <attribute name="rgba" type="array" array_type="float" array_size="4" default="0.5 0.5 0.5 1"/>
+                <attribute name="flatskin" type="keyword" valid_values="false true"/>
+              </attributes>
+              <children>
+                <element name="contact">
+                  <attributes>
+                    <attribute name="contype" type="int" default="1"/>
+                    <attribute name="conaffinity" type="int" default="1"/>
+                    <attribute name="condim" type="int" default="3"/>
+                    <attribute name="priority" type="int"/>
+                    <attribute name="friction" type="array" array_type="float" array_size="3" default="1 0.005 0.0001"/>
+                    <attribute name="solmix" type="float"/>
+                    <attribute name="solref" type="array" array_type="float" array_size="2" default="0.02 1"/>
+                    <attribute name="solimp" type="array" array_type="float" array_size="5" default="0.9 0.95 0.001 0.5 2"/>
+                    <attribute name="margin" type="float"/>
+                    <attribute name="gap" type="float"/>
+                    <attribute name="selfcollide" type="keyword" valid_values="none narrow bvh sap auto" default="auto"/>
+                    <attribute name="activelayers" type="int" default="1"/>
+                    <attribute name="adhesion" type="float"/>
+                    <attribute name="adhesionside" type="keyword" valid_values="both pos neg"/>
+                    <attribute name="ipc" type="keyword" valid_values="false true"/>
+                  </attributes>
+                </element>
+                <element name="edge">
+                  <attributes>
+                    <attribute name="stiffness" type="float"/>
+                    <attribute name="damping" type="float"/>
+                  </attributes>
+                </element>
+                <element name="elasticity">
+                  <attributes>
+                    <attribute name="young" type="float"/>
+                    <attribute name="poisson" type="float"/>
+                    <attribute name="shear" type="float"/>
+                    <attribute name="damping" type="float"/>
+                    <attribute name="thickness" type="float" default="-1"/>
+                    <attribute name="yield" type="array" array_type="float" array_size="2"/>
+                    <attribute name="elastic2d" type="keyword" valid_values="none bend stretch both"/>
+                    <attribute name="section" type="keyword" valid_values="circle box"/>
+                    <attribute name="sectionsize" type="array" array_type="float" array_size="2"/>
+                  </attributes>
+                </element>
+              </children>
             </element>
             <element name="pair" namespace="contact">
               <attributes>
@@ -464,6 +517,7 @@
                 <attribute name="solreffriction" type="array" array_type="float" array_size="2"/>
                 <attribute name="solimpfriction" type="array" array_type="float" array_size="5"/>
                 <attribute name="frictionloss" type="float"/>
+                <attribute name="tensionref" type="keyword" valid_values="mean first last" default="mean"/>
                 <attribute name="springlength" type="array" array_type="float" array_size="2"/>
                 <attribute name="springyield" type="float"/>
                 <attribute name="width" type="float"/>
@@ -772,7 +826,7 @@
             <attribute name="mass" type="float"/>
             <attribute name="density" type="float" default="1000"/>
             <attribute name="shellinertia" type="keyword" valid_values="false true"/>
-            <attribute name="solmix" type="float" default="1"/>
+            <attribute name="solmix" type="float"/>
             <attribute name="solref" type="array" array_type="float" array_size="2" default="0.02 1"/>
             <attribute name="solimp" type="array" array_type="float" array_size="5" default="0.9 0.95 0.001 0.5 2"/>
             <attribute name="margin" type="float"/>
@@ -816,7 +870,7 @@
         </element>
         <element name="camera">
           <attributes>
-            <attribute name="projection" type="keyword" valid_values="perspective orthographic"/>
+            <attribute name="projection" type="keyword" valid_values="perspective orthographic fisheye"/>
             <attribute name="fovy" type="float" default="45"/>
             <attribute name="ipd" type="float" default="0.068"/>
             <attribute name="resolution" type="array" array_type="int" array_size="2" default="1 1"/>
@@ -833,6 +887,7 @@
             <attribute name="principal" type="array" array_type="float" array_size="2"/>
             <attribute name="principalpixel" type="array" array_type="float" array_size="2"/>
             <attribute name="sensorsize" type="array" array_type="float" array_size="2"/>
+            <attribute name="distortion" type="array" array_type="float" array_size="8"/>
             <attribute name="user" type="array" array_type="float"/>
           </attributes>
         </element>
@@ -856,6 +911,55 @@
             <attribute name="specular" type="array" array_type="float" array_size="3" default="0.3 0.3 0.3"/>
             <attribute name="mode" type="keyword" valid_values="fixed track trackcom targetbody targetbodycom" default="fixed"/>
           </attributes>
+        </element>
+        <element name="flex" namespace="deformable">
+          <attributes>
+            <attribute name="group" type="int"/>
+            <attribute name="radius" type="float" default="0.005"/>
+            <attribute name="material" type="reference" reference_namespace="material"/>
+            <attribute name="rgba" type="array" array_type="float" array_size="4" default="0.5 0.5 0.5 1"/>
+            <attribute name="flatskin" type="keyword" valid_values="false true"/>
+          </attributes>
+          <children>
+            <element name="contact">
+              <attributes>
+                <attribute name="contype" type="int" default="1"/>
+                <attribute name="conaffinity" type="int" default="1"/>
+                <attribute name="condim" type="int" default="3"/>
+                <attribute name="priority" type="int"/>
+                <attribute name="friction" type="array" array_type="float" array_size="3" default="1 0.005 0.0001"/>
+                <attribute name="solmix" type="float"/>
+                <attribute name="solref" type="array" array_type="float" array_size="2" default="0.02 1"/>
+                <attribute name="solimp" type="array" array_type="float" array_size="5" default="0.9 0.95 0.001 0.5 2"/>
+                <attribute name="margin" type="float"/>
+                <attribute name="gap" type="float"/>
+                <attribute name="selfcollide" type="keyword" valid_values="none narrow bvh sap auto" default="auto"/>
+                <attribute name="activelayers" type="int" default="1"/>
+                <attribute name="adhesion" type="float"/>
+                <attribute name="adhesionside" type="keyword" valid_values="both pos neg"/>
+                <attribute name="ipc" type="keyword" valid_values="false true"/>
+              </attributes>
+            </element>
+            <element name="edge">
+              <attributes>
+                <attribute name="stiffness" type="float"/>
+                <attribute name="damping" type="float"/>
+              </attributes>
+            </element>
+            <element name="elasticity">
+              <attributes>
+                <attribute name="young" type="float"/>
+                <attribute name="poisson" type="float"/>
+                <attribute name="shear" type="float"/>
+                <attribute name="damping" type="float"/>
+                <attribute name="thickness" type="float" default="-1"/>
+                <attribute name="yield" type="array" array_type="float" array_size="2"/>
+                <attribute name="elastic2d" type="keyword" valid_values="none bend stretch both"/>
+                <attribute name="section" type="keyword" valid_values="circle box"/>
+                <attribute name="sectionsize" type="array" array_type="float" array_size="2"/>
+              </attributes>
+            </element>
+          </children>
         </element>
         <element name="pair" namespace="contact">
           <attributes>
@@ -888,6 +992,7 @@
             <attribute name="solreffriction" type="array" array_type="float" array_size="2"/>
             <attribute name="solimpfriction" type="array" array_type="float" array_size="5"/>
             <attribute name="frictionloss" type="float"/>
+            <attribute name="tensionref" type="keyword" valid_values="mean first last" default="mean"/>
             <attribute name="springlength" type="array" array_type="float" array_size="2"/>
             <attribute name="springyield" type="float"/>
             <attribute name="width" type="float"/>
@@ -1142,6 +1247,7 @@
             <attribute name="normal" type="array" array_type="float"/>
             <attribute name="texcoord" type="array" array_type="float"/>
             <attribute name="face" type="array" array_type="int"/>
+            <attribute name="facetexcoord" type="array" array_type="int"/>
             <attribute name="refpos" type="array" array_type="float" array_size="3"/>
             <attribute name="refquat" type="array" array_type="float" array_size="4" default="1 0 0 0"/>
             <attribute name="scale" type="array" array_type="float" array_size="3" default="1 1 1"/>
@@ -1345,7 +1451,7 @@
                 <attribute name="mass" type="float"/>
                 <attribute name="density" type="float" default="1000"/>
                 <attribute name="shellinertia" type="keyword" valid_values="false true"/>
-                <attribute name="solmix" type="float" default="1"/>
+                <attribute name="solmix" type="float"/>
                 <attribute name="solref" type="array" array_type="float" array_size="2" default="0.02 1"/>
                 <attribute name="solimp" type="array" array_type="float" array_size="5" default="0.9 0.95 0.001 0.5 2"/>
                 <attribute name="margin" type="float"/>
@@ -1409,7 +1515,7 @@
               <attributes>
                 <attribute name="name" type="identifier"/>
                 <attribute name="class" type="reference" reference_namespace="default"/>
-                <attribute name="projection" type="keyword" valid_values="perspective orthographic"/>
+                <attribute name="projection" type="keyword" valid_values="perspective orthographic fisheye"/>
                 <attribute name="fovy" type="float" default="45"/>
                 <attribute name="ipd" type="float" default="0.068"/>
                 <attribute name="resolution" type="array" array_type="int" array_size="2" default="1 1"/>
@@ -1427,6 +1533,7 @@
                 <attribute name="principal" type="array" array_type="float" array_size="2"/>
                 <attribute name="principalpixel" type="array" array_type="float" array_size="2"/>
                 <attribute name="sensorsize" type="array" array_type="float" array_size="2"/>
+                <attribute name="distortion" type="array" array_type="float" array_size="8"/>
                 <attribute name="user" type="array" array_type="float"/>
               </attributes>
             </element>
@@ -1472,6 +1579,7 @@
             <element name="flexcomp" repeated="true">
               <attributes>
                 <attribute name="name" type="identifier" required="true"/>
+                <attribute name="class" type="reference" reference_namespace="default"/>
                 <attribute name="type" type="keyword" valid_values="grid box cylinder ellipsoid square disc circle mesh gmsh direct"/>
                 <attribute name="group" type="int"/>
                 <attribute name="dim" type="int"/>
@@ -1530,14 +1638,16 @@
                     <attribute name="condim" type="int" default="3"/>
                     <attribute name="priority" type="int"/>
                     <attribute name="friction" type="array" array_type="float" array_size="3" default="1 0.005 0.0001"/>
-                    <attribute name="solmix" type="float" default="1"/>
+                    <attribute name="solmix" type="float"/>
                     <attribute name="solref" type="array" array_type="float" array_size="2" default="0.02 1"/>
                     <attribute name="solimp" type="array" array_type="float" array_size="5" default="0.9 0.95 0.001 0.5 2"/>
                     <attribute name="margin" type="float"/>
                     <attribute name="gap" type="float"/>
                     <attribute name="selfcollide" type="keyword" valid_values="none narrow bvh sap auto" default="auto"/>
                     <attribute name="activelayers" type="int" default="1"/>
-                    <attribute name="passive" type="keyword" valid_values="false true"/>
+                    <attribute name="adhesion" type="float"/>
+                    <attribute name="adhesionside" type="keyword" valid_values="both pos neg"/>
+                    <attribute name="ipc" type="keyword" valid_values="false true"/>
                   </attributes>
                 </element>
                 <element name="pin" repeated="true">
@@ -1582,7 +1692,7 @@
             <attribute name="mass" type="float"/>
             <attribute name="density" type="float" default="1000"/>
             <attribute name="shellinertia" type="keyword" valid_values="false true"/>
-            <attribute name="solmix" type="float" default="1"/>
+            <attribute name="solmix" type="float"/>
             <attribute name="solref" type="array" array_type="float" array_size="2" default="0.02 1"/>
             <attribute name="solimp" type="array" array_type="float" array_size="5" default="0.9 0.95 0.001 0.5 2"/>
             <attribute name="margin" type="float"/>
@@ -1646,7 +1756,7 @@
           <attributes>
             <attribute name="name" type="identifier"/>
             <attribute name="class" type="reference" reference_namespace="default"/>
-            <attribute name="projection" type="keyword" valid_values="perspective orthographic"/>
+            <attribute name="projection" type="keyword" valid_values="perspective orthographic fisheye"/>
             <attribute name="fovy" type="float" default="45"/>
             <attribute name="ipd" type="float" default="0.068"/>
             <attribute name="resolution" type="array" array_type="int" array_size="2" default="1 1"/>
@@ -1664,6 +1774,7 @@
             <attribute name="principal" type="array" array_type="float" array_size="2"/>
             <attribute name="principalpixel" type="array" array_type="float" array_size="2"/>
             <attribute name="sensorsize" type="array" array_type="float" array_size="2"/>
+            <attribute name="distortion" type="array" array_type="float" array_size="8"/>
             <attribute name="user" type="array" array_type="float"/>
           </attributes>
         </element>
@@ -1695,6 +1806,7 @@
         <element name="flexcomp" repeated="true">
           <attributes>
             <attribute name="name" type="identifier" required="true"/>
+            <attribute name="class" type="reference" reference_namespace="default"/>
             <attribute name="type" type="keyword" valid_values="grid box cylinder ellipsoid square disc circle mesh gmsh direct"/>
             <attribute name="group" type="int"/>
             <attribute name="dim" type="int"/>
@@ -1753,14 +1865,16 @@
                 <attribute name="condim" type="int" default="3"/>
                 <attribute name="priority" type="int"/>
                 <attribute name="friction" type="array" array_type="float" array_size="3" default="1 0.005 0.0001"/>
-                <attribute name="solmix" type="float" default="1"/>
+                <attribute name="solmix" type="float"/>
                 <attribute name="solref" type="array" array_type="float" array_size="2" default="0.02 1"/>
                 <attribute name="solimp" type="array" array_type="float" array_size="5" default="0.9 0.95 0.001 0.5 2"/>
                 <attribute name="margin" type="float"/>
                 <attribute name="gap" type="float"/>
                 <attribute name="selfcollide" type="keyword" valid_values="none narrow bvh sap auto" default="auto"/>
                 <attribute name="activelayers" type="int" default="1"/>
-                <attribute name="passive" type="keyword" valid_values="false true"/>
+                <attribute name="adhesion" type="float"/>
+                <attribute name="adhesionside" type="keyword" valid_values="both pos neg"/>
+                <attribute name="ipc" type="keyword" valid_values="false true"/>
               </attributes>
             </element>
             <element name="pin" repeated="true">
@@ -1794,6 +1908,7 @@
         <element name="flex" repeated="true" namespace="deformable">
           <attributes>
             <attribute name="name" type="identifier"/>
+            <attribute name="class" type="reference" reference_namespace="default"/>
             <attribute name="group" type="int"/>
             <attribute name="dim" type="int" default="2"/>
             <attribute name="radius" type="float" default="0.005"/>
@@ -1818,14 +1933,16 @@
                 <attribute name="condim" type="int" default="3"/>
                 <attribute name="priority" type="int"/>
                 <attribute name="friction" type="array" array_type="float" array_size="3" default="1 0.005 0.0001"/>
-                <attribute name="solmix" type="float" default="1"/>
+                <attribute name="solmix" type="float"/>
                 <attribute name="solref" type="array" array_type="float" array_size="2" default="0.02 1"/>
                 <attribute name="solimp" type="array" array_type="float" array_size="5" default="0.9 0.95 0.001 0.5 2"/>
                 <attribute name="margin" type="float"/>
                 <attribute name="gap" type="float"/>
                 <attribute name="selfcollide" type="keyword" valid_values="none narrow bvh sap auto" default="auto"/>
                 <attribute name="activelayers" type="int" default="1"/>
-                <attribute name="passive" type="keyword" valid_values="false true"/>
+                <attribute name="adhesion" type="float"/>
+                <attribute name="adhesionside" type="keyword" valid_values="both pos neg"/>
+                <attribute name="ipc" type="keyword" valid_values="false true"/>
               </attributes>
             </element>
             <element name="edge">
@@ -1918,6 +2035,7 @@
             <attribute name="solreffriction" type="array" array_type="float" array_size="2" default="0.02 1"/>
             <attribute name="solimpfriction" type="array" array_type="float" array_size="5" default="0.9 0.95 0.001 0.5 2"/>
             <attribute name="frictionloss" type="float"/>
+            <attribute name="tensionref" type="keyword" valid_values="mean first last" default="mean"/>
             <attribute name="springlength" type="array" array_type="float" array_size="2" default="-1 -1"/>
             <attribute name="springyield" type="float"/>
             <attribute name="width" type="float" default="0.003"/>
@@ -1933,12 +2051,15 @@
             <element name="site" repeated="true">
               <attributes>
                 <attribute name="site" type="reference" reference_namespace="site" required="true"/>
+                <attribute name="capstan" type="float"/>
               </attributes>
             </element>
             <element name="geom" repeated="true">
               <attributes>
                 <attribute name="geom" type="reference" reference_namespace="geom" required="true"/>
                 <attribute name="sidesite" type="reference" reference_namespace="site"/>
+                <attribute name="turns" type="float"/>
+                <attribute name="capstan" type="float"/>
               </attributes>
             </element>
             <element name="pulley" repeated="true">
@@ -2950,6 +3071,8 @@
             <attribute name="geom2" type="reference" reference_namespace="geom"/>
             <attribute name="body1" type="reference" reference_namespace="body"/>
             <attribute name="body2" type="reference" reference_namespace="body"/>
+            <attribute name="site1" type="reference" reference_namespace="site"/>
+            <attribute name="site2" type="reference" reference_namespace="site"/>
           </attributes>
         </element>
         <element name="normal" repeated="true" namespace="sensor">
@@ -2966,6 +3089,8 @@
             <attribute name="geom2" type="reference" reference_namespace="geom"/>
             <attribute name="body1" type="reference" reference_namespace="body"/>
             <attribute name="body2" type="reference" reference_namespace="body"/>
+            <attribute name="site1" type="reference" reference_namespace="site"/>
+            <attribute name="site2" type="reference" reference_namespace="site"/>
           </attributes>
         </element>
         <element name="fromto" repeated="true" namespace="sensor">
@@ -2982,6 +3107,8 @@
             <attribute name="geom2" type="reference" reference_namespace="geom"/>
             <attribute name="body1" type="reference" reference_namespace="body"/>
             <attribute name="body2" type="reference" reference_namespace="body"/>
+            <attribute name="site1" type="reference" reference_namespace="site"/>
+            <attribute name="site2" type="reference" reference_namespace="site"/>
           </attributes>
         </element>
         <element name="contact" repeated="true" namespace="sensor">

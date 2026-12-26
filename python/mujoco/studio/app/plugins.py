@@ -204,6 +204,23 @@ class InitEvent(messages.Event):
 
 
 @dataclasses.dataclass
+class HostedGuiConfig:
+  """Per-hosted-GUI startup visibility and dock override for `studio_app.App`.
+
+  Attributes:
+    open: Optional initial visibility override (`None` keeps the plugin's own
+      default).
+    dock: Optional initial dock slot override (`'right'`, `'left'`, `'bottom'`,
+      `'profiler'`, `'floating'`, or any `ux.get_dock_nodes()` name; `None`
+      falls back to the panel's `GuiShapeHint` or
+      `Config.hosted_gui_default_dock`).
+  """
+
+  open: bool | None = None
+  dock: str | None = None
+
+
+@dataclasses.dataclass
 class Config:
   """Configures the studio_app App.
 
@@ -220,6 +237,12 @@ class Config:
   show_view_gizmo: bool = True
   show_status_bar: bool = True
   show_inspector: bool = True
+  # Per-hosted-GUI startup visibility and dock overrides keyed by name or ###id.
+  hosted_guis: dict[str, HostedGuiConfig] = dataclasses.field(
+      default_factory=dict
+  )
+  # Default dock target for hosted GUIs without an explicit dock override.
+  hosted_gui_default_dock: str = 'right'
 
 
 # Sim-side plugins that back App's step control and history scrubbing UI.
@@ -268,14 +291,22 @@ class App(plugin.ViewerPlugin):
     self.theme = ux.load_theme()
     self.config = config or Config()
     self.status = 'Ready'
+    self._workspace_rect: tuple[float, float, float, float] | None = None
+    self._dock_nodes: dict[str, int] = {}
+    self._applied_open_overrides: set[str] = set()
+    self._focused_hosted_guis: set[str] = set()
+    self._floating_gui_offsets: dict[str, int] = {}
     self._reset_app_state()
 
   @messages.handler(priority=messages.Priority.CRITICAL)
   def _on_viewer_init(self, _: plugin.ViewerInitEvent) -> None:
+    # Register as the viewer's single designated host plugin.
+    self.viewer.gui_host = self
     # Creating the web viewer configures the web server's logger.
     install_console_hooks()
     self.theme = ux.load_settings(def_theme=self.theme)
     ux.setup_theme(self.theme)
+    self.viewer.dispatch(plugin.ThemeEvent(theme=self.theme))
     self.align_camera()
     self.viewer.dispatch(InitEvent(app=self))
 
@@ -283,6 +314,7 @@ class App(plugin.ViewerPlugin):
     """Resets studio_app state (step control, ux)."""
     self.step_control_state = sim.StepControl()
     self.ux_state = ux.UxState()
+    self._shown_ids_edit_text: str | None = None
     if self._viewer is not None:
       self.align_camera()
 
@@ -311,6 +343,9 @@ class App(plugin.ViewerPlugin):
         lambda: sim_history.SimHistorySnapshot.from_ux_state(self.ux_state),
         lambda: messages.MjOptionSnapshot(opt=copy.deepcopy(self.model.opt)),
         lambda: messages.ThreadPoolEvent(nthread=self.ux_state.nthread),
+        # Defer accessing `viewer.batch` until send_if_changes invokes it.
+        # pylint: disable-next=unnecessary-lambda
+        lambda: self.viewer.batch.select_snapshot(),
     ):
       yield
 
@@ -383,6 +418,29 @@ class App(plugin.ViewerPlugin):
       if handled:
         return
 
+  def _pick_scene(
+      self,
+      model: mujoco.MjModel,
+      data: mujoco.MjData,
+      camera: mujoco.MjvCamera,
+      x: float,
+      y: float,
+      aspect_ratio: float,
+      vis_options: mujoco.MjvOption,
+      tolerance: float = 0.0,
+  ) -> ux.PickResult:
+    """Picks across visible simulations and activates the hit simulation."""
+    if not self.viewer.batch.enabled or self.viewer.batch.active_sim is None:
+      return inputs.pick_view(
+          model, data, camera, x, y, aspect_ratio, vis_options, tolerance
+      )
+    picked, index = self.viewer.batch.pick(
+        model, data, camera, x, y, aspect_ratio, vis_options
+    )
+    if picked.dist >= 0 and index != self.viewer.batch.active_sim:
+      self.set_active_sim(index)
+    return picked
+
   def handle_camera_tracking_mouse_events(self) -> None:
     """Handles mouse events for camera tracking."""
     return inputs.handle_camera_tracking_mouse_events(
@@ -391,7 +449,142 @@ class App(plugin.ViewerPlugin):
         self.viewer.camera,
         self.viewer.vis_options,
         self.ux_state,
+        pick_fn=self._pick_scene,
+        active_offset_fn=lambda: self.viewer.batch.active_offset(self.model),
+        bottom_inset=self._status_bar_bottom_inset(),
     )
+
+  def set_active_sim(self, index: int) -> None:
+    """Switches the viewer and the sim side to another sim of the batch."""
+    prev = self.viewer.batch.active_sim
+    self.viewer.batch.set_active_sim(index, self.model, self.data)
+    if self.viewer.batch.active_sim != prev:
+      self.viewer.perturb.active = 0
+
+  def batch_gui(self) -> None:
+    """Controls for the simulations of the batch."""
+    # TODO(matijak): Port this panel to C++, together with the `Batch` state it
+    # edits, so that the C++ Studio can show batches too.
+    batch = self.viewer.batch
+    layout = batch.layout
+    failed = batch.failed_sims()
+    if failed:
+      ids_str = ', '.join(str(sim_id) for sim_id, _ in failed[:8])
+      if len(failed) > 8:
+        ids_str += ', ...'
+      imgui.TextUnformatted(f'Diverged ({len(failed)}): {ids_str}')
+    if batch.active_sim is not None:
+      changed, index = imgui.SliderInt(
+          'Active', batch.active_sim, 0, max(batch.nsim - 1, 0)
+      )
+      if changed:
+        self.set_active_sim(index)
+      imgui.SetItemTooltip(
+          'Active simulation for perturbations,\n'
+          'inspector edits, and tracking cameras.'
+      )
+    changed, shown = imgui.SliderInt(
+        'Shown',
+        batch.shown_nsim,
+        1,
+        batch.nsim,
+        f'%d/{batch.nsim}',
+    )
+    if changed:
+      batch.shown_nsim = shown
+      self._shown_ids_edit_text = None
+    imgui.SetItemTooltip('Number of simulations shown / total in the batch.')
+
+    ids_text = (
+        self._shown_ids_edit_text
+        if self._shown_ids_edit_text is not None
+        else batch.shown_ids_csv()
+    )
+    box_height = imgui.GetTextLineHeightWithSpacing() * 2.5
+    flags = int(imgui.InputTextFlags.WordWrap) | int(
+        imgui.InputTextFlags.CtrlEnterForNewLine
+    )
+    changed, new_ids_text = imgui.InputTextMultiline(
+        'Shown IDs', ids_text, imgui.Vec2(0, box_height), flags
+    )
+    if changed:
+      self._shown_ids_edit_text = new_ids_text
+      prev_active = batch.active_sim
+      if batch.set_shown_ids_csv(new_ids_text, self.model, self.data):
+        if batch.active_sim != prev_active:
+          self.viewer.perturb.active = 0
+    if not imgui.IsItemActive():
+      self._shown_ids_edit_text = None
+    imgui.SetItemTooltip(
+        'Comma-separated simulation indices to show\n(e.g. "0, 3, 7").'
+    )
+
+    table_flags = int(imgui.TableFlags.BordersInnerH) | int(
+        imgui.TableFlags.SizingStretchProp
+    )
+    if imgui.BeginTable('##BatchVisibility', 3, table_flags):
+      imgui.TableSetupColumn('', int(imgui.TableColumnFlags.WidthFixed))
+      imgui.TableSetupColumn('Active')
+      imgui.TableSetupColumn('Others')
+      imgui.TableHeadersRow()
+
+      imgui.TableNextRow()
+      imgui.TableNextColumn()
+      imgui.TextUnformatted('Geometry')
+      imgui.TableNextColumn()
+      imgui.BeginDisabled(True)
+      imgui.Checkbox('##ActiveGeometry', True)
+      imgui.EndDisabled()
+      imgui.TableNextColumn()
+      imgui.SetNextItemWidth(-1)
+      changed, others_idx = imgui.Combo(
+          '##OthersGeometry',
+          int(layout.others_visibility),
+          ['Hidden', 'Visible', 'Transparent'],
+      )
+      if changed:
+        layout.others_visibility = sim.OthersVisibility(others_idx)
+      imgui.SetItemTooltip(
+          'Visibility of non-active simulations\n'
+          "(Transparent uses the model's map alpha)."
+      )
+
+      imgui.TableNextRow()
+      imgui.TableNextColumn()
+      imgui.TextUnformatted('Decorations')
+      imgui.TableNextColumn()
+      imgui.BeginDisabled(True)
+      imgui.Checkbox('##ActiveDecorations', True)
+      imgui.EndDisabled()
+      imgui.TableNextColumn()
+      changed, others_decor = imgui.Checkbox(
+          '##OthersDecorated', layout.others_decorated
+      )
+      if changed:
+        layout.others_decorated = others_decor
+      imgui.SetItemTooltip(
+          'Draw visual decorations (contacts, frames, labels)\n'
+          'on non-active simulations too.'
+      )
+
+      imgui.EndTable()
+
+    changed, spacing = imgui.InputFloat(
+        'Spacing', batch.spacing(self.model), 0.0, 0.0, '%.2f m'
+    )
+    if changed:
+      layout.spacing = spacing
+    imgui.SetItemTooltip(
+        'Distance between grid cells in meters\n'
+        '(0 draws all simulations at the origin,\n'
+        'negative restores the automatic spacing).'
+    )
+    changed, columns = imgui.SliderInt(
+        'Columns', layout.columns, 0, max(batch.nsim, 1), '%d'
+    )
+    if changed:
+      layout.columns = columns
+    imgui.SetItemTooltip('Grid columns (0 for a square grid).')
 
   def handle_mouse_events(
       self,
@@ -405,6 +598,9 @@ class App(plugin.ViewerPlugin):
         self.viewer.perturb,
         self.ux_state,
         move_camera=self.viewer.client_camera is None,
+        pick_fn=self._pick_scene,
+        active_offset_fn=lambda: self.viewer.batch.active_offset(self.model),
+        bottom_inset=self._status_bar_bottom_inset(),
     )
 
   def reset_physics(self) -> None:
@@ -483,17 +679,115 @@ class App(plugin.ViewerPlugin):
       # Forward single-step requests as events (reliable, never dropped).
       self._forward_single_step()
 
+  def _status_bar_bottom_inset(self) -> float:
+    """Returns bottom viewport pixels reserved by an external status bar."""
+    window = self.viewer.status_bar_window
+    return window[3] if window is not None else 0.0
+
+  def _hosted_gui_config(self, gui: plugin.HostedGui) -> HostedGuiConfig | None:
+    """Returns the `HostedGuiConfig` matching `gui` by name or ###id."""
+    return self.config.hosted_guis.get(gui.name) or self.config.hosted_guis.get(
+        gui.id
+    )
+
+  def _hosted_gui_dock_slot(self, gui: plugin.HostedGui) -> str:
+    """Returns the initial dock slot name for `gui`."""
+    # Explicit Config override wins; otherwise map shape_hint, else default.
+    cfg = self._hosted_gui_config(gui)
+    if cfg is not None and cfg.dock is not None:
+      return cfg.dock
+    if gui.shape_hint in (
+        plugin.GuiShapeHint.TALL,
+        plugin.GuiShapeHint.SQUARE,
+    ):
+      return 'right'
+    if gui.shape_hint == plugin.GuiShapeHint.WIDE:
+      return 'bottom'
+    return self.config.hosted_gui_default_dock
+
+  def _build_hosted_gui(
+      self, event: messages.HostGuiEvent, gui: plugin.HostedGui
+  ) -> None:
+    """Hosts a plugin `HostedGui` in a Studio docked or floating window."""
+    if not gui.open:
+      return
+
+    # Resolve the target dock slot (override, shape hint, or default).
+    slot = self._hosted_gui_dock_slot(gui)
+    dock_id = self._dock_nodes.get(slot, 0)
+
+    # Apply initial dock or cascaded floating position using FirstUseEver so
+    # user rearrangements saved in the .ini file always win on restart.
+    if dock_id:
+      imgui.SetNextWindowDockID(dock_id, imgui.Cond.FirstUseEver)
+      # Bring newly docked hosted panels to front once so they do not start
+      # buried behind built-in tabs such as Inspector.
+      if gui.id not in self._focused_hosted_guis:
+        self._focused_hosted_guis.add(gui.id)
+        imgui.SetNextWindowFocus()
+    elif self._workspace_rect is not None:
+      wx, wy, _, _ = self._workspace_rect
+      slot_index = self._floating_gui_offsets.setdefault(
+          gui.id, len(self._floating_gui_offsets)
+      )
+      offset = 12.0 + 28.0 * (slot_index % 8)
+      imgui.SetNextWindowPos(
+          imgui.Vec2(wx + offset, wy + offset), imgui.Cond.FirstUseEver
+      )
+
+    # Open the host window and run the plugin's widget callback when visible.
+    expanded, gui.open = imgui.Begin(gui.name, gui.open)
+    if expanded:
+      event.build(gui)
+    imgui.End()
+
+  def _build_host_menus_gui(self, guis: tuple[plugin.HostedGui, ...]) -> None:
+    """Appends the Plugins and Help menus to the main menu bar.
+
+    These are built while hosting rather than in `build_gui` so that the
+    Plugins menu lists the hosted GUIs managed by `studio_app.App` on this
+    frame.
+
+    Args:
+      guis: The hosted GUIs claimed by `studio_app.App` on this frame.
+    """
+    # Append to the main menu bar already started by build_gui.
+    if not imgui.BeginMainMenuBar():
+      return
+    if guis and imgui.BeginMenu('Plugins'):
+      for item in guis:
+        if imgui.MenuItem(item.name, '', item.open):
+          item.open = not item.open
+        if item.description:
+          imgui.SetItemTooltip(item.description)
+      imgui.EndMenu()
+    if imgui.BeginMenu('Help'):
+      version = f'Version {mujoco.mj_versionString()}'
+      imgui.MenuItem(version)
+      imgui.EndMenu()
+    imgui.EndMainMenuBar()
+
   def build_gui(self) -> None:
     """Emit full Studio UI."""
-    # TODO(matijak): Consider adding a PreBuildGuiEvent and moving the theme and
-    # dockspace setup below into a handler for it. That would guarantee the
-    # dockspace exists before any plugin's BuildGuiEvent handler submits
-    # windows, instead of relying on App's Priority.CRITICAL.
+    # Set up theme, dockspace, and top-level chrome before user plugins run.
     ux.setup_theme(self.theme)
+    self.viewer.show_status_bar = self.config.show_status_bar
+    status_bar_height = self._status_bar_bottom_inset() or (
+        ux.status_bar_height() if self.config.show_status_bar else 0.0
+    )
     workspace_rect = ux.configure_docking_layout(
         show_toolbar=self.config.show_toolbar,
-        show_status_bar=self.config.show_status_bar,
+        status_bar_height=status_bar_height,
     )
+    # Cache workspace bounds and dock node aliases for _on_host_gui.
+    self._workspace_rect = workspace_rect
+    nodes = ux.get_dock_nodes()
+    self._dock_nodes = {
+        **nodes,
+        'left': nodes.get('options', 0),
+        'right': nodes.get('inspector', 0),
+        'bottom': nodes.get('console', 0),
+    }
 
     io = imgui.GetIO()
     if io.WantSaveIniSettings:
@@ -514,8 +808,13 @@ class App(plugin.ViewerPlugin):
             ux.save_settings(self.theme)
           if imgui.MenuItem('Reset Config'):
             ux.reset_config()
+            prev_theme = self.theme
+            # Update self.theme first so _on_theme skips save_settings and
+            # leaves the reset ini file clean while still notifying listeners.
             self.theme = ux.load_settings(def_theme=ux.GuiTheme.LIGHT)
             ux.setup_theme(self.theme)
+            if self.theme != prev_theme:
+              self.viewer.dispatch(plugin.ThemeEvent(theme=self.theme))
           imgui.Separator()
           if imgui.MenuItem('Options', 'Tab', self.config.show_options):
             self.config.show_options = not self.config.show_options
@@ -537,15 +836,11 @@ class App(plugin.ViewerPlugin):
           if imgui.MenuItem('Console', '', self.config.show_console):
             self.config.show_console = not self.config.show_console
           imgui.Separator()
-          changed, self.theme = ux.theme_menu_gui(self.theme)
+          changed, theme = ux.theme_menu_gui(self.theme)
           if changed:
-            ux.setup_theme(self.theme)
-            ux.save_settings(self.theme)
+            self.viewer.dispatch(plugin.ThemeEvent(theme=theme))
           imgui.EndMenu()
-        if imgui.BeginMenu('Help'):
-          version = f'Version {mujoco.mj_versionString()}'
-          imgui.MenuItem(version)
-          imgui.EndMenu()
+        # The Plugins and Help menus are appended by _build_host_menus_gui.
         imgui.EndMainMenuBar()
 
       # -- Tool Bar -----------------------------------------------------------
@@ -629,6 +924,11 @@ class App(plugin.ViewerPlugin):
               self.viewer.camera,
           )
           imgui.TreePop()
+        if self.viewer.batch.enabled and imgui.TreeNodeEx(
+            'Batch', node_flags | int(imgui.TreeNodeFlags.DefaultOpen)
+        ):
+          self.batch_gui()
+          imgui.TreePop()
         imgui.End()
 
       # -- Right pane: Inspector ----------------------------------------------
@@ -706,22 +1006,19 @@ class App(plugin.ViewerPlugin):
 
       # -- Status bar ---------------------------------------------------------
       if self.config.show_status_bar:
-        imgui.PushStyleVar(imgui.StyleVar.CellPadding, imgui.Vec2(0, 0))
-        imgui.PushStyleVar(imgui.StyleVar.FramePadding, imgui.Vec2(0, 0))
-        imgui.PushStyleVar(imgui.StyleVar.WindowPadding, imgui.Vec2(0, 0))
-        if imgui.Begin('StatusBar'):
-          if imgui.BeginTable('##StatusBarTable', 2):
-            imgui.TableSetupColumn('', int(imgui.TableColumnFlags.WidthStretch))
-            imgui.TableSetupColumn('', int(imgui.TableColumnFlags.WidthFixed))
-            imgui.TableNextColumn()
-            imgui.TextUnformatted(self.status)
-            imgui.TableNextColumn()
-            self.config.show_console = ux.console_status_gui(
-                self.config.show_console
-            )
-            imgui.EndTable()
-        imgui.End()
-        imgui.PopStyleVar(3)
+        status_bar_window = self.viewer.status_bar_window
+        if ux.begin_status_bar_window(
+            ux.StatusBarAlignment.LEFT, status_bar_window
+        ):
+          imgui.TextUnformatted(self.status)
+          ux.end_status_bar_window()
+        if ux.begin_status_bar_window(
+            ux.StatusBarAlignment.RIGHT, status_bar_window
+        ):
+          self.config.show_console = ux.console_status_gui(
+              self.config.show_console
+          )
+          ux.end_status_bar_window()
 
     # Mirrored for viewers whose client moves the camera (client_camera), after
     # everything above that can switch the camera mode.
@@ -765,6 +1062,10 @@ class App(plugin.ViewerPlugin):
 
   @messages.handler(priority=messages.Priority.INTERNAL)
   def _on_theme(self, event: plugin.ThemeEvent) -> None:
+    # Startup (_on_viewer_init) and Reset Config update self.theme before
+    # dispatching so this returns early without re-saving the config file.
+    if event.theme == self.theme:
+      return
     self.theme = event.theme
     ux.setup_theme(self.theme)
     ux.save_settings(self.theme)
@@ -776,3 +1077,21 @@ class App(plugin.ViewerPlugin):
   @messages.handler(priority=messages.Priority.CRITICAL)
   def _on_build_gui(self, _: messages.BuildGuiEvent) -> None:
     self.build_gui()
+
+  @messages.handler(priority=messages.Priority.LOWEST)
+  def _on_host_gui(self, event: messages.HostGuiEvent) -> None:
+    # Claim any hosted GUIs left unclaimed by cooperating plugins.
+    hosted = event.claim_all()
+
+    # Apply startup visibility overrides before the menu shows the open flags.
+    for gui in hosted:
+      if gui.id not in self._applied_open_overrides:
+        self._applied_open_overrides.add(gui.id)
+        cfg = self._hosted_gui_config(gui)
+        if cfg is not None and cfg.open is not None:
+          gui.open = cfg.open
+
+    # Build the Plugins/Help menus first so toggles take effect on this frame.
+    self._build_host_menus_gui(hosted)
+    for gui in hosted:
+      self._build_hosted_gui(event, gui)
